@@ -1,0 +1,388 @@
+import { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Eye,
+  FolderPlus,
+  HardDrive,
+  Image as ImageIcon,
+  Search,
+  Sparkles,
+  Trash2,
+  Users,
+  Wand2,
+} from 'lucide-react';
+import type { AssetsData, HostCapabilities, MediaPreviewResult } from '../types';
+import { useI18n } from '../lib/i18n';
+
+interface AssetsRefPacksViewProps {
+  data: AssetsData | null;
+  capabilities: HostCapabilities;
+  onAction: (action: string, payload?: Record<string, unknown>) => Promise<void>;
+  onPreviewMedia: (urlOrPath: string) => Promise<MediaPreviewResult>;
+  onAttachSelectedToAgent: (summaryText: string) => Promise<void>;
+}
+
+type AssetSubTab = 'library' | 'refpacks' | 'loras' | 'storage';
+
+function formatBytes(bytes?: number): string {
+  if (!bytes) return '--';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function AssetsRefPacksView({
+  data,
+  capabilities,
+  onAction,
+  onPreviewMedia,
+  onAttachSelectedToAgent,
+}: AssetsRefPacksViewProps) {
+  const { t } = useI18n();
+  const [subTab, setSubTab] = useState<AssetSubTab>('library');
+  const [query, setQuery] = useState('');
+  const [kindFilter, setKindFilter] = useState<string>('all');
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [previews, setPreviews] = useState<Record<string, string>>({});
+  const [newAssetName, setNewAssetName] = useState('');
+  const [newAssetKind, setNewAssetKind] = useState<'image' | 'video' | 'audio' | 'ref'>('image');
+
+  const assets = data?.assets ?? [];
+  const refpacks = data?.refpacks ?? [];
+  const loras = data?.loras ?? [];
+  const storage = data?.storage;
+
+  const filteredAssets = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return assets.filter((item) => {
+      if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
+      if (q) {
+        const hay = `${item.name} ${item.path ?? ''} ${(item.tags ?? []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [assets, query, kindFilter]);
+
+  const selectedAssets = useMemo(
+    () => assets.filter((a) => selectedIds[a.id]),
+    [assets, selectedIds],
+  );
+
+  const handleToggleSelect = (id: string) => {
+    setSelectedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handlePreview = async (id: string, urlOrPath?: string) => {
+    if (!urlOrPath) return;
+    if (urlOrPath.startsWith('data:')) {
+      setPreviews((prev) => ({ ...prev, [id]: urlOrPath }));
+      return;
+    }
+    const res = await onPreviewMedia(urlOrPath);
+    if (res.dataUrl) {
+      setPreviews((prev) => ({ ...prev, [id]: res.dataUrl! }));
+    }
+  };
+
+  const handleAttachSelected = async () => {
+    if (!selectedAssets.length) return;
+    const lines = selectedAssets.map(
+      (a) => `- [${a.kind}] ${a.name} (${a.id})${a.path ? ` path=${a.path}` : ''}`,
+    );
+    await onAttachSelectedToAgent(
+      `Selected Director Studio assets (${selectedAssets.length}):\n${lines.join('\n')}`,
+    );
+  };
+
+  const handleCreateAsset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newAssetName.trim();
+    if (!name) return;
+    await onAction('upload', { name, kind: newAssetKind });
+    setNewAssetName('');
+  };
+
+  return (
+    <div className="ds-stack">
+      <div className="ds-between">
+        <div className="ds-subtabs" role="tablist" aria-label={t('资产子视图', 'Asset Views')}>
+          <button type="button" role="tab" aria-selected={subTab === 'library'} className="ds-subtab" onClick={() => setSubTab('library')}>
+            {t('素材库', 'Library')} ({assets.length})
+          </button>
+          <button type="button" role="tab" aria-selected={subTab === 'refpacks'} className="ds-subtab" onClick={() => setSubTab('refpacks')}>
+            {t('角色 RefPacks', 'RefPacks')} ({refpacks.length})
+          </button>
+          <button type="button" role="tab" aria-selected={subTab === 'loras'} className="ds-subtab" onClick={() => setSubTab('loras')}>
+            {t('LoRA 资产', 'LoRAs')} ({loras.length})
+          </button>
+          <button type="button" role="tab" aria-selected={subTab === 'storage'} className="ds-subtab" onClick={() => setSubTab('storage')}>
+            {t('存储缓存', 'Storage')}
+          </button>
+        </div>
+
+        {(capabilities.updateModelContext || capabilities.message) && selectedAssets.length > 0 && (
+          <button type="button" className="ds-btn ds-btn-lime" onClick={handleAttachSelected}>
+            <Sparkles size={13} aria-hidden="true" />
+            <span>
+              {t(`附加选中素材给 Agent (${selectedAssets.length})`, `Attach Selected to Agent (${selectedAssets.length})`)}
+            </span>
+          </button>
+        )}
+      </div>
+
+      {subTab === 'library' && (
+        <section className="ds-card ds-stack">
+          <div className="ds-between">
+            <div className="ds-row" style={{ flex: 1, minWidth: 200 }}>
+              <div style={{ position: 'relative', flex: 1, minWidth: 160 }}>
+                <Search size={13} aria-hidden="true" style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-3)' }} />
+                <label htmlFor="asset-search" className="visually-hidden">{t('搜索素材', 'Search assets')}</label>
+                <input
+                  id="asset-search"
+                  className="ds-input"
+                  style={{ paddingLeft: 28 }}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t('按名称 / 路径 / 标签搜索...', 'Search name, path, tags...')}
+                />
+              </div>
+
+              <label htmlFor="asset-kind-filter" className="visually-hidden">{t('素材类型', 'Asset kind')}</label>
+              <select
+                id="asset-kind-filter"
+                className="ds-select"
+                style={{ width: 'auto' }}
+                value={kindFilter}
+                onChange={(e) => setKindFilter(e.target.value)}
+              >
+                <option value="all">{t('全部类型', 'All Kinds')}</option>
+                <option value="image">{t('图像', 'Image')}</option>
+                <option value="ref">{t('参考图', 'Reference')}</option>
+                <option value="video">{t('视频', 'Video')}</option>
+                <option value="audio">{t('音频', 'Audio')}</option>
+              </select>
+            </div>
+
+            <form onSubmit={handleCreateAsset} className="ds-row">
+              <label htmlFor="new-asset-name" className="visually-hidden">{t('新素材文件名', 'New asset filename')}</label>
+              <input
+                id="new-asset-name"
+                className="ds-input"
+                style={{ width: 170 }}
+                value={newAssetName}
+                onChange={(e) => setNewAssetName(e.target.value)}
+                placeholder={t('登记素材名称...', 'Register asset name...')}
+              />
+              <select
+                aria-label={t('新素材类型', 'New asset kind')}
+                className="ds-select"
+                style={{ width: 'auto' }}
+                value={newAssetKind}
+                onChange={(e) => setNewAssetKind(e.target.value as 'image' | 'video' | 'audio' | 'ref')}
+              >
+                <option value="image">Image</option>
+                <option value="ref">Ref</option>
+                <option value="video">Video</option>
+                <option value="audio">Audio</option>
+              </select>
+              <button type="submit" className="ds-btn" disabled={!newAssetName.trim()}>
+                <FolderPlus size={13} aria-hidden="true" />
+                <span>{t('新建素材', 'Add')}</span>
+              </button>
+            </form>
+          </div>
+
+          {!filteredAssets.length ? (
+            <p className="ds-muted">{t('未找到匹配素材。', 'No matching assets.')}</p>
+          ) : (
+            <div className="ds-grid-cards">
+              {filteredAssets.map((asset) => {
+                const previewSrc = previews[asset.id] || (asset.url?.startsWith('data:') ? asset.url : undefined);
+                const checked = Boolean(selectedIds[asset.id]);
+                return (
+                  <article key={asset.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
+                    <div className="ds-thumb">
+                      {previewSrc ? (
+                        <img src={previewSrc} alt={asset.name} />
+                      ) : (
+                        <div className="ds-stack" style={{ alignItems: 'center', gap: 4 }}>
+                          <ImageIcon size={22} aria-hidden="true" />
+                          <span className="ds-mono" style={{ fontSize: 11 }}>{asset.kind.toUpperCase()}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="ds-between">
+                      <label className="ds-row" style={{ cursor: 'pointer', minWidth: 0, flex: 1 }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleSelect(asset.id)}
+                        />
+                        <span style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {asset.name}
+                        </span>
+                      </label>
+                      <span className="ds-badge">{formatBytes(asset.sizeBytes)}</span>
+                    </div>
+
+                    {asset.tags && asset.tags.length > 0 && (
+                      <div className="ds-chip-row">
+                        {asset.tags.map((tag) => (
+                          <span key={tag} className="ds-badge">#{tag}</span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="ds-between">
+                      <button
+                        type="button"
+                        className="ds-btn"
+                        disabled={!asset.url && !asset.path}
+                        onClick={() => handlePreview(asset.id, asset.url || asset.path)}
+                      >
+                        <Eye size={13} aria-hidden="true" />
+                        <span>{t('预览', 'Preview')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn-danger"
+                        onClick={() => onAction('delete', { id: asset.id })}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                        <span>{t('删除', 'Delete')}</span>
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {subTab === 'refpacks' && (
+        <section className="ds-card ds-stack">
+          <div className="ds-card-header">
+            <h2 className="ds-card-title">
+              <Users size={15} aria-hidden="true" />
+              <span>{t('角色连续性 RefPacks', 'Character Continuity RefPacks')}</span>
+            </h2>
+            <span className="ds-badge">{refpacks.length}</span>
+          </div>
+
+          <div className="ds-grid-cards">
+            {refpacks.map((rp) => (
+              <article key={rp.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
+                {rp.previewUrl && (
+                  <div className="ds-thumb">
+                    <img src={rp.previewUrl} alt={`${rp.character} ${rp.state}`} />
+                  </div>
+                )}
+                <div className="ds-between">
+                  <strong style={{ fontSize: 13 }}>{rp.name}</strong>
+                  <span
+                    className="ds-badge"
+                    data-tone={rp.status === 'ready' ? 'ok' : rp.status === 'building' ? 'warn' : undefined}
+                  >
+                    {rp.status.toUpperCase()}
+                  </span>
+                </div>
+                <div className="ds-muted" style={{ fontSize: 12 }}>
+                  {rp.character} · {rp.state} · {rp.imageCount} {t('张参考图', 'refs')}
+                </div>
+                {rp.anchorPrompt && (
+                  <div className="ds-pre" style={{ maxHeight: 72 }}>{rp.anchorPrompt}</div>
+                )}
+                {rp.status !== 'ready' && (
+                  <button
+                    type="button"
+                    className="ds-btn"
+                    onClick={() => onAction('refpacks_action', { op: 'mark_ready', refpackId: rp.id })}
+                  >
+                    <CheckCircle2 size={13} aria-hidden="true" />
+                    <span>{t('标记为就绪', 'Mark Ready')}</span>
+                  </button>
+                )}
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {subTab === 'loras' && (
+        <section className="ds-card ds-stack">
+          <div className="ds-card-header">
+            <h2 className="ds-card-title">
+              <Wand2 size={15} aria-hidden="true" />
+              <span>{t('LoRA 权重库', 'LoRA Weights Index')}</span>
+            </h2>
+            <button type="button" className="ds-btn ds-btn-lime" style={{ minBlockSize: 32 }} onClick={() => onAction('scan_loras')}>
+              <span>{t('扫描 .safetensors', 'Scan .safetensors')}</span>
+            </button>
+          </div>
+
+          <div className="ds-stack">
+            {loras.map((lora) => (
+              <div key={lora.id} className="ds-subcard ds-between">
+                <div className="ds-stack" style={{ gap: 4 }}>
+                  <div className="ds-row">
+                    <strong>{lora.name}</strong>
+                    {lora.baseModel && <span className="ds-badge" data-tone="info">{lora.baseModel}</span>}
+                    {lora.sizeMb && <span className="ds-badge">{lora.sizeMb} MB</span>}
+                  </div>
+                  <span className="ds-mono ds-muted" style={{ fontSize: 11.5 }}>{lora.filename}</span>
+                  {lora.triggerWords && lora.triggerWords.length > 0 && (
+                    <div className="ds-chip-row">
+                      {lora.triggerWords.map((w) => (
+                        <span key={w} className="ds-badge" data-tone="lime">{w}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <span className="ds-badge" data-tone="ok">{(lora.status || 'indexed').toUpperCase()}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {subTab === 'storage' && (
+        <section className="ds-card ds-stack">
+          <div className="ds-card-header">
+            <h2 className="ds-card-title">
+              <HardDrive size={15} aria-hidden="true" />
+              <span>{t('共享资产存储与缓存', 'Shared Storage & Cache')}</span>
+            </h2>
+            <button type="button" className="ds-btn ds-btn-danger" onClick={() => onAction('cache_cleanup')}>
+              <Trash2 size={13} aria-hidden="true" />
+              <span>{t('清理临时缓存', 'Clean Temp Cache')}</span>
+            </button>
+          </div>
+
+          {storage ? (
+            <div className="ds-kpi-grid">
+              <div className="ds-kpi">
+                <span className="ds-kpi-label">{t('已用存储', 'Used Storage')}</span>
+                <span className="ds-kpi-value">{storage.usedGb.toFixed(1)} GB</span>
+                <span className="ds-kpi-sub">/ {storage.totalGb} GB</span>
+              </div>
+              <div className="ds-kpi">
+                <span className="ds-kpi-label">{t('可清理缓存', 'Reclaimable Cache')}</span>
+                <span className="ds-kpi-value">{storage.cacheGb.toFixed(1)} GB</span>
+                <span className="ds-kpi-sub">FFmpeg / VAE tmp</span>
+              </div>
+              <div className="ds-kpi">
+                <span className="ds-kpi-label">{t('资产条目数', 'Library Items')}</span>
+                <span className="ds-kpi-value">{storage.itemsCount}</span>
+                <span className="ds-kpi-sub">{t('索引健康', 'Healthy')}</span>
+              </div>
+            </div>
+          ) : (
+            <p className="ds-muted">{t('暂无存储统计。', 'No storage telemetry.')}</p>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

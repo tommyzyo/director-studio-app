@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "director-studio-app": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/server.mjs"],
+      "env": {
+        "DIRECTOR_STUDIO_APP_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

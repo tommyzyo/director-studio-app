@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Director Studio">
+  <title>Director Studio</title>
+  <!-- Obsidian frame readable on both light and dark surfaces -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#09090b" stroke="#27272a" stroke-width="2"/>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="none" stroke="#d2ff00" stroke-opacity="0.16" stroke-width="1"/>
+  <!-- Director clapper top bar (~12% outer margin from edge) -->
+  <g transform="translate(18, 20)">
+    <!-- Clapper slate hinged top -->
+    <path d="M6 16 L86 4 L88 18 L8 30 Z" fill="#d2ff00" opacity="0.95"/>
+    <!-- Clapper diagonal darkroom cuts -->
+    <path d="M22 13.5 L30 12.2 L24 27.5 L16 28.8 Z" fill="#09090b"/>
+    <path d="M46 9.8 L54 8.5 L48 23.8 L40 25.1 Z" fill="#09090b"/>
+    <path d="M70 6.1 L78 4.8 L72 20.1 L64 21.4 Z" fill="#09090b"/>
+    <!-- Main darkroom slate body -->
+    <rect x="6" y="30" width="80" height="58" rx="10" fill="#14151b" stroke="#d2ff00" stroke-width="3.5"/>
+    <!-- Director aperture ring & center iris -->
+    <circle cx="46" cy="59" r="18" fill="none" stroke="#d2ff00" stroke-width="3.2"/>
+    <path d="M46 41 L54 54 L46 59 Z" fill="#d2ff00" opacity="0.9"/>
+    <path d="M64 59 L51 67 L46 59 Z" fill="#d2ff00" opacity="0.72"/>
+    <path d="M46 77 L38 64 L46 59 Z" fill="#d2ff00" opacity="0.9"/>
+    <path d="M28 59 L41 51 L46 59 Z" fill="#d2ff00" opacity="0.72"/>
+    <circle cx="46" cy="59" r="6" fill="#09090b" stroke="#d2ff00" stroke-width="2.5"/>
+    <circle cx="46" cy="59" r="2.2" fill="#d2ff00"/>
+  </g>
+</svg>

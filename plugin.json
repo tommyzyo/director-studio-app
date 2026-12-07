@@ -1,0 +1,15 @@
+{
+  "name": "director-studio-app",
+  "displayName": "Director Studio",
+  "version": "1.0.0",
+  "description": "Native Antigravity MCP App cockpit for Director Studio: hybrid Local/Colab GPU racing, live request queue, assets & RefPacks, timeline review, and serverless workflows.",
+  "logo": "assets/logo.svg",
+  "author": "tommyzyo",
+  "homepage": "https://tommyzyo.github.io/director-studio-app/",
+  "repository": "https://github.com/tommyzyo/director-studio-app",
+  "suggestedPrompts": [
+    "Open Director Studio panel",
+    "Check GPU cluster status and start a G4 race",
+    "Inspect recent render requests and timeline shots"
+  ]
+}
