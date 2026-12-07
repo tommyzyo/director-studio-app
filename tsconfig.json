@@ -13,5 +13,5 @@
     "jsx": "react-jsx",
     "strict": true
   },
-  "include": ["src/ui"]
+  "include": ["src/ui", "src/shared"]
 }

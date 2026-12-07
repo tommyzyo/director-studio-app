@@ -209,6 +209,9 @@ function StudioCockpit() {
       );
       if (res.compute) {
         setCompute(res.compute);
+        if (res.compute.coldStart) {
+          setWorkflows((prev) => (prev ? { ...prev, coldStart: res.compute!.coldStart } : prev));
+        }
       } else {
         await loadTab('compute', true);
       }
@@ -256,6 +259,9 @@ function StudioCockpit() {
     try {
       const res = await transport.callTool<WorkflowsData>('app_studio_workflows', { action, ...payload });
       setWorkflows(res);
+      if (res.coldStart) {
+        setCompute((prev) => (prev ? { ...prev, coldStart: res.coldStart } : prev));
+      }
       showToast(t(`已提交 ${action}`, `Submitted ${action}`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : t('执行失败', 'Execution failed'), 'err');

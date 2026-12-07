@@ -1,5 +1,6 @@
 import type {
   AssetsData,
+  ColdStartState,
   ComputeData,
   MediaPreviewResult,
   OverviewData,
@@ -9,6 +10,14 @@ import type {
   TimelineData,
   WorkflowsData,
 } from '../types';
+import {
+  H3_COLAB_PRESETS,
+  H3_COLD_START_CAPSULES,
+  H3_DEPLOYMENTS,
+  H3_DIRECTOR_CAPSULES,
+  H3_MODELS,
+  H3_TEMPLATES,
+} from '../../shared/h3-catalog';
 
 function makeSvgPreview(title: string, subtitle: string, accent = '#d2ff00', bg = '#101116'): string {
   const safeTitle = title.replace(/[<>&"']/g, '');
@@ -36,6 +45,13 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+const demoColdStart: ColdStartState = {
+  activeTemplateId: 'tpl_h3_hybrid_selflift_2x',
+  activeProfile: 'ten_eros',
+  strategy: 'minimal_base_plus_per_workflow_capsule',
+  capsules: structuredClone(H3_COLD_START_CAPSULES),
+};
+
 const demoCompute: ComputeData = {
   connection: {
     mode: 'demo',
@@ -49,31 +65,35 @@ const demoCompute: ComputeData = {
     name: 'Radeon RX 7900 XTX (24GB)',
     arch: 'RDNA3 / ROCm 6.3',
     vramTotalGb: 24,
-    vramUsedGb: 16.8,
-    vramFreeGb: 7.2,
-    utilPercent: 64,
-    tempC: 61,
-    comfyStatus: 'ready (port 8188)',
-    loadedModels: ['Wan2.2-14B-FP8', 'Qwen3-TTS-1.7B', 'RealESRGAN-x4'],
+    vramUsedGb: 16.4,
+    vramFreeGb: 7.6,
+    utilPercent: 58,
+    tempC: 60,
+    comfyStatus: 'ComfyUI v0.45.5 (运行:1 排队:0)',
+    loadedModels: [
+      'minimax_h3_image_pruned_int8_convrot.safetensors',
+      'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors',
+      'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+    ],
   },
   colab: {
     accounts: [
       {
         name: 'colab-ultra-01',
-        label: 'Ultra Pool A',
+        label: '主力 Colab Ultra',
         tier: 'Colab Enterprise Ultra',
         activeCount: 1,
         maxSlots: 4,
-        ccuRemaining: 842,
+        ccuRemaining: 1811.5,
         status: 'ready',
       },
       {
         name: 'colab-pro-02',
-        label: 'Pro Pool B',
-        tier: 'Colab Pro+',
+        label: '备用 Colab Ultra',
+        tier: 'Colab Enterprise Ultra',
         activeCount: 0,
-        maxSlots: 2,
-        ccuRemaining: 310,
+        maxSlots: 4,
+        ccuRemaining: 1475.5,
         status: 'ready',
       },
     ],
@@ -83,11 +103,11 @@ const demoCompute: ComputeData = {
         account: 'colab-ultra-01',
         gpu: 'G4 96G',
         vramTotalGb: 96,
-        vramUsedGb: 41.2,
+        vramUsedGb: 51.0,
         ramTotalGb: 128,
-        ramUsedGb: 38.4,
+        ramUsedGb: 42.6,
         diskTotalGb: 256,
-        diskUsedGb: 84.0,
+        diskUsedGb: 92.4,
         status: 'running',
         comfyUrl: 'https://colab-rt-8812.example.com',
         uptimeSec: 2740,
@@ -105,86 +125,69 @@ const demoCompute: ComputeData = {
         autoMountComfy: true,
         attempts: 4,
         elapsedSec: 38,
-        wonRuntimeId: 'rt-g4-8812',
-        message: 'Acquired G4 96G runtime & mounted ComfyUI workflow bridge',
+        wonRuntimeId: 'rt-g4-demo',
+        message: '已抢占 G4 96G 并挂载 comfyui_cuda_capsule_v1.tar.gz + Hybrid 2X 冷启动胶囊',
         startedAt: new Date(Date.now() - 2800_000).toISOString(),
       },
     ],
-    presets: [
-      {
-        id: 'cinema_2k_hunt',
-        name: 'Cinema 2K 猎手 (G4/H100)',
-        gpus: ['G4 96G', 'H100 80G'],
-        description: '优先抢占 80G+ 大显存卡用于 OBVPM 2K 与 14B 满载推理',
-      },
-      {
-        id: 'high_vram_any',
-        name: '大显存全选 (G4/H100/A100-80)',
-        gpus: ['G4 96G', 'H100 80G', 'A100 80G'],
-        description: '最高命中率并发池，适合长镜头视频批处理',
-      },
-      {
-        id: 'fast_tts_lora',
-        name: '轻量推理 (A100-40/L4/T4)',
-        gpus: ['A100 40G', 'L4 24G', 'T4 16G'],
-        description: '低 CCU 消耗，适合 TTS 配音、字幕与 LoRA 采样',
-      },
-    ],
+    presets: structuredClone(H3_COLAB_PRESETS),
   },
+  coldStart: demoColdStart,
 };
 
 const demoRequests: RequestsData = {
   requests: [
     {
       id: 'req-obvpm-904',
-      product: 'obvpm-cinema-2k',
-      model: 'Wan2.2-OBVPM-Fast',
+      product: 'obvpm',
+      model: 'minimax-h3-obvpm/generate',
       status: 'running',
-      prompt: 'Pastel grand hotel lobby, symmetrical tracking shot, 35mm film grain, deadpan concierge',
+      prompt: 'OBVPM Timeline · .mctx/.cond 续写 Shot 03 走廊推镜（Hybrid B25-49 INT8）',
       progress: 68,
       durationMs: 42100,
       createdAt: new Date(Date.now() - 90_000).toISOString(),
-      payload: { ratio: '2.39:1', steps: 24, backend: 'colab_live', runtime: 'rt-g4-8812' },
+      payload: { ratio: '2.39:1', templateId: 'tpl_minimax_h3_obvpm_generate', runtime: 'rt-g4-8812' },
     },
     {
       id: 'req-upscale-903',
-      product: 'video-upscale-2k',
-      model: 'RealESRGAN-V2-Joint',
+      product: 'film/upscale',
+      model: 'minimax-h3-obvpm/upscale',
       status: 'queued',
-      prompt: 'Shot 03 2K mastering + -18 LUFS audio loudnorm',
+      prompt: 'OBVPM 全片 3D 潜空间联合超分（upscale_regen_2k_ic_fast · FastVAE V2 · -18 LUFS）',
       progress: 0,
       createdAt: new Date(Date.now() - 40_000).toISOString(),
-      payload: { sigma: 0.8, nr: 1.0, targetLufs: -18 },
+      payload: { preset: 'upscale_regen_2k_ic_fast', targetMp: 3.7, masterAudioLoudnorm: true },
     },
     {
-      id: 'req-vlog-902',
-      product: 'vlog-walk-talk',
-      model: 'SelfLift-2X-DualRes',
+      id: 'req-v8d-902',
+      product: 'workflow',
+      model: 'workflow/v8d-refpacks-dualres-2k',
       status: 'succeeded',
-      prompt: 'Morning studio walk-and-talk segment #2 with continuous breath gaps',
+      prompt: 'V8d DualRes 2K 多机位锁人锁景对谈精编（2688×1536 · 2X Detail VAE）',
       progress: 100,
       durationMs: 63800,
       createdAt: new Date(Date.now() - 600_000).toISOString(),
-      outputUrl: makeSvgPreview('VLOG CLIP #902', '1080x1920 • 24fps • -16 LUFS'),
-      payload: { fps: 24, voice: 'Qwen3-TTS-Conversational' },
+      outputUrl: makeSvgPreview('V8D DUALRES 2K', '2688x1536 • 24fps • Shared-AV'),
+      payload: { templateId: 'tpl_8e935428e9', policy: 'colab_live' },
     },
     {
-      id: 'req-tts-901',
-      product: 'tts-audition',
-      model: 'Qwen3-TTS-1.7B',
-      status: 'failed',
-      prompt: 'Dry narrator monologue take 4',
-      progress: 22,
+      id: 'req-h3img-901',
+      product: 'minimax-h3-image/t2i',
+      model: 'minimax-h3-image/t2i',
+      status: 'succeeded',
+      prompt: '4MP 角色定妆底图（Qwen3.5-9B PE 提示词增强）',
+      progress: 100,
+      durationMs: 7400,
       createdAt: new Date(Date.now() - 1200_000).toISOString(),
-      error: 'Local VRAM pressure (19.4/24GB); retry after freeing VRAM or routing to Colab',
-      payload: { speaker: 'narrator-deadpan' },
+      outputUrl: makeSvgPreview('H3 IMAGE 4MP', '2048x2048 • Qwen3.5 PE'),
+      payload: { megapixels: 4, steps: 6, enable_pe: true },
     },
   ],
   tasks: [
     {
-      id: 'task-sync-11',
-      title: 'Sync ComfyUI LoRA index on rt-g4-8812',
-      kind: 'runtime-sync',
+      id: 'task-capsule-sync',
+      title: '同步 Colab G4 冷启动胶囊 · tpl_h3_hybrid_selflift_2x (51.0 GB)',
+      kind: 'cold_start_sync',
       status: 'running',
       progress: 75,
       backend: 'colab_live',
@@ -192,13 +195,13 @@ const demoRequests: RequestsData = {
     },
     {
       id: 'task-qc-10',
-      title: '362-frame patch_max visual QC (Shot 01-02)',
+      title: 'OBVPM 时间轴 .mctx/.cond 连续性闸门校验',
       kind: 'visual-qc',
       status: 'completed',
       progress: 100,
       backend: 'local_gpu',
       createdAt: new Date(Date.now() - 420_000).toISOString(),
-      result: { maxPatchScore: 0.041, checkerboard: false, status: 'PASS' },
+      result: { keyframesAligned: true, audioLufs: -18.0, status: 'PASS' },
     },
   ],
 };
@@ -281,24 +284,34 @@ const demoAssets: AssetsData = {
   ],
   loras: [
     {
-      id: 'lora-pastel-35mm',
-      name: 'Pastel 35mm Cinema',
-      filename: 'pastel_35mm_cinema_v2.safetensors',
-      baseModel: 'Wan2.2-14B',
-      sizeMb: 312,
-      triggerWords: ['pastel35mm', 'symmetrical_dolly'],
-      status: 'indexed',
-      path: 'models/loras/pastel_35mm_cinema_v2.safetensors',
+      id: 'lora-dmad-4step',
+      name: 'DMAD 4-Step Full Critic (H3)',
+      filename: 'dmad_minimax_h3_4step_full_critic_comfyui.safetensors',
+      baseModel: 'MiniMax-H3 Hybrid B25-49',
+      sizeMb: 1866,
+      triggerWords: ['dmad_4step', 'hybrid_2x'],
+      status: 'ready',
+      path: 'models/loras/dmad_minimax_h3_4step_full_critic_comfyui.safetensors',
     },
     {
-      id: 'lora-selflift-skin',
-      name: 'SelfLift Natural Skin',
-      filename: 'selflift_natural_skin_r16.safetensors',
-      baseModel: 'Wan2.1-I2V',
-      sizeMb: 184,
-      triggerWords: ['natural_daylight', 'handheld_vlog'],
+      id: 'lora-open-regen-2k',
+      name: 'Open-H3 Regenerate 2K IC Rank-21',
+      filename: 'minimax_h3_open_regenerate_2k_ic_lora_avg_rank_21_bf16.safetensors',
+      baseModel: 'MiniMax-H3 Ref2VA',
+      sizeMb: 428,
+      triggerWords: ['open_h3_ic', 'skin_detail_2k'],
+      status: 'ready',
+      path: 'models/loras/minimax_h3_open_regenerate_2k_ic_lora_avg_rank_21_bf16.safetensors',
+    },
+    {
+      id: 'lora-facial-realism',
+      name: 'H3 Facial Realism Close-up CP2000',
+      filename: 'minimax-h3-facial-realism-closeup-cp2000.safetensors',
+      baseModel: 'MiniMax-H3 Singularity',
+      sizeMb: 318,
+      triggerWords: ['closeup_skin', 'natural_lighting'],
       status: 'indexed',
-      path: 'models/loras/selflift_natural_skin_r16.safetensors',
+      path: 'models/loras/minimax-h3-facial-realism-closeup-cp2000.safetensors',
     },
   ],
   storage: {
@@ -312,62 +325,70 @@ const demoAssets: AssetsData = {
 const demoTimeline: TimelineData = {
   projects: [
     {
-      id: 'proj-grand-express',
-      title: 'The Grand Express — Chapter I',
+      id: 'proj-obvpm-zibuyu',
+      title: '子不语 · OBVPM Hybrid B25-49 连续剧集',
       mode: 'obvpm',
-      aspectRatio: '2.39:1',
+      aspectRatio: '16:9',
       durationSec: 45,
       status: 'in_review',
     },
     {
+      id: 'proj-v8d-talk',
+      title: '茶室双人对谈 · V8d RefPacks DualRes 2K',
+      mode: 'film',
+      aspectRatio: '16:9',
+      durationSec: 30,
+      status: 'in_review',
+    },
+    {
       id: 'proj-studio-vlog',
-      title: 'Studio Morning Walk-Talk Ep.4',
+      title: 'Hybrid Vlog 一镜到底 · 22帧重叠续接',
       mode: 'vlog',
       aspectRatio: '9:16',
       durationSec: 32,
       status: 'rough_cut',
     },
   ],
-  activeProjectId: 'proj-grand-express',
+  activeProjectId: 'proj-obvpm-zibuyu',
   shots: [
     {
       id: 'shot-01',
       index: 1,
-      title: 'Lobby Clockwork Pan',
+      title: 'OBVPM Pin-01 · 廊檐听雨首镜 (.mctx)',
       mode: 'obvpm',
       status: 'approved',
       durationSec: 15,
-      camera: 'Whip pan + symmetrical lock',
-      prompt: 'Grand pastel lobby, concierge steps onto brass elevator mark, deadpan posture',
-      dialogue: 'Punctuality is merely architecture measured in seconds.',
-      previewUrl: makeSvgPreview('SHOT 01 • APPROVED', '15s • 2.39:1 • 2K Mastered', '#34d399'),
+      camera: '35mm Steady Lateral · Sol-Attn',
+      prompt: 'MiniMax-H3 Hybrid B25-49 生成首镜并保存潜空间 .mctx/.cond，自然雨滴环境音同步',
+      dialogue: '五点钟雨停之前，先去把东厢的灯点上。',
+      previewUrl: makeSvgPreview('OBVPM SHOT 01 • .MCTX', '15s • Hybrid B25-49 • 2K FastVAE V2', '#34d399'),
       score: 96,
     },
     {
       id: 'shot-02',
       index: 2,
-      title: 'Corridor Tracking Monologue',
+      title: 'OBVPM Pin-02 · 向后续写推门进厅 (Extend)',
       mode: 'obvpm',
       status: 'upscaled',
       durationSec: 15,
-      camera: 'Lateral dolly 24fps steady',
-      prompt: 'Mint corridor doors opening sequentially, burgundy coat continuity',
-      dialogue: 'Every guest carries two suitcases and three unspoken alibis.',
-      previewUrl: makeSvgPreview('SHOT 02 • UPSCALED', '15s • 2K V2 • QC Pass', '#d2ff00'),
-      score: 92,
+      camera: 'OBVPM Extend · 2X Detail VAE',
+      prompt: '承接 Shot 01 潜空间上下文无缝推门入厅，Shared-AV 脚步声与木门吱呀声连续',
+      dialogue: '屋里的老座钟好像比昨天慢了两分钟。',
+      previewUrl: makeSvgPreview('OBVPM SHOT 02 • 2K V2', '15s • 3D Latent Upscale • -18 LUFS', '#d2ff00'),
+      score: 93,
     },
     {
       id: 'shot-03',
       index: 3,
-      title: 'Platform Rain Transition',
+      title: 'OBVPM Pin-03 · 换装双镜桥接 (Bridge)',
       mode: 'film',
       status: 'needs_revision',
       durationSec: 15,
-      camera: 'Static wide 35mm',
-      prompt: 'Train platform mist, switch to Raincoat Shift RefPack, warm luggage cart',
-      dialogue: 'The 06:14 express never waits for apologies.',
-      previewUrl: makeSvgPreview('SHOT 03 • REVISION', 'Check Raincoat RefPack Wardrobe', '#fbbf24'),
-      score: 78,
+      camera: 'FL2VA Bridge · Ref Sheet Locked',
+      prompt: '调用 Raincoat Shift RefPack 与 Bridge 模式衔接室内至站台场景',
+      dialogue: '站台上那班车可不会等任何人。',
+      previewUrl: makeSvgPreview('OBVPM SHOT 03 • BRIDGE', 'Check Raincoat RefPack Wardrobe', '#fbbf24'),
+      score: 81,
     },
   ],
   supervision: [
@@ -376,7 +397,7 @@ const demoTimeline: TimelineData = {
       shotId: 'shot-03',
       author: 'Co-Director',
       severity: 'warn',
-      text: 'Shot 03 需切换至 Raincoat Shift RefPack，保持领口雨渍与徽章一致。',
+      text: 'Shot 03 使用 OBVPM Bridge 前需切换 Raincoat Shift RefPack，保持领口徽章与袖口一致。',
       resolved: false,
       createdAt: new Date(Date.now() - 1500_000).toISOString(),
     },
@@ -385,140 +406,25 @@ const demoTimeline: TimelineData = {
       shotId: 'shot-02',
       author: 'Audio QC',
       severity: 'note',
-      text: '对白响度已压平至 -18.0 LUFS，建议保留 0.4s 换气间隙。',
+      text: '已启用 -18.0 LUFS 响度归一化，H3 Shared-AV 换气与木门声场连续。',
       resolved: true,
       createdAt: new Date(Date.now() - 3200_000).toISOString(),
     },
   ],
   vlog: {
     segmentsCount: 6,
-    paceScore: 91,
-    audioLufs: -16.4,
+    paceScore: 92,
+    audioLufs: -18.0,
     status: 'cadence-balanced',
   },
 };
 
 const demoWorkflows: WorkflowsData = {
-  models: [
-    {
-      id: 'wan22-obvpm-fast',
-      name: 'Wan2.2 OBVPM Cinema 2K Fast',
-      family: 'Wan 2.2 14B',
-      category: 't2v',
-      defaultBackend: 'colab_live',
-      vramRequiredGb: 48,
-      description: '单主角 24fps 宽银幕长镜头生成，支持 Shared-AV 声画延续与 2K 精修。',
-      paramsSchema: [
-        { key: 'prompt', label: '镜头提示词 / Prompt', type: 'text', defaultValue: 'Symmetrical pastel hotel corridor, steady lateral dolly, 35mm' },
-        { key: 'durationSec', label: '时长 (s)', type: 'number', defaultValue: 15 },
-        { key: 'aspectRatio', label: '画幅', type: 'select', defaultValue: '2.39:1', options: ['2.39:1', '16:9', '9:16'] },
-      ],
-    },
-    {
-      id: 'selflift-2x-vlog',
-      name: 'SelfLift 2X DualRes Vlog',
-      family: 'Hybrid B25-49',
-      category: 'i2v',
-      defaultBackend: 'colab_live',
-      vramRequiredGb: 32,
-      description: '自拍走播双分辨率管线，强制 8MP+ 人像锚点与自然对话韵律。',
-      paramsSchema: [
-        { key: 'prompt', label: '动作与场景描述', type: 'text', defaultValue: 'Walking through sunlit alley, natural hand gestures, eye contact' },
-        { key: 'durationSec', label: '时长 (s)', type: 'number', defaultValue: 8 },
-      ],
-    },
-    {
-      id: 'qwen3-tts-voice',
-      name: 'Qwen3-TTS 1.7B Conversational',
-      family: 'Qwen3-TTS',
-      category: 'tts',
-      defaultBackend: 'local_gpu',
-      vramRequiredGb: 6,
-      description: '本地低显存高自然度口语配音，保留换气与停顿节奏。',
-      paramsSchema: [
-        { key: 'text', label: '台词文本', type: 'text', defaultValue: 'Every detail on this slate was measured twice before sunrise.' },
-        { key: 'lufs', label: '目标响度 (LUFS)', type: 'number', defaultValue: -18 },
-      ],
-    },
-    {
-      id: 'cinema-2k-upscale',
-      name: 'Joint 3.7MP V2 2K Upscaler',
-      family: 'Postprocess V2',
-      category: 'upscale',
-      defaultBackend: 'local_gpu',
-      vramRequiredGb: 12,
-      description: 'sigma 0.8 + NR 1.0 无损锐化升频至 2K，保持原音轨与比例。',
-      paramsSchema: [
-        { key: 'sigma', label: 'Sigma', type: 'number', defaultValue: 0.8 },
-        { key: 'nr', label: 'NR 强度', type: 'number', defaultValue: 1.0 },
-      ],
-    },
-  ],
-  templates: [
-    {
-      id: 'tpl-obvpm-extend',
-      name: 'OBVPM 2K Extend & Master',
-      category: 'Cinema Pipeline',
-      description: '尾帧延续 + Shared-AV 音色锁定 + 362 帧 patch_max 质检 + 2K 升频',
-      stepsCount: 4,
-      defaultPolicy: 'colab_live',
-      tags: ['2.39:1', 'obvpm', '2k'],
-    },
-    {
-      id: 'tpl-refpack-build',
-      name: 'RefPack Multi-Angle Builder',
-      category: 'Character Continuity',
-      description: '生成正/侧/背 6 视图并锁定服装与道具状态',
-      stepsCount: 3,
-      defaultPolicy: 'local_gpu',
-      tags: ['refpack', 'consistency'],
-    },
-    {
-      id: 'tpl-dry-audit',
-      name: 'Storyboard Dry-Run Preflight',
-      category: 'Verification',
-      description: '不消耗 GPU 算力，校验镜头时长、音画对齐与资产引用',
-      stepsCount: 2,
-      defaultPolicy: 'dry_run',
-      tags: ['preflight', 'zero-gpu'],
-    },
-  ],
-  deployments: [
-    {
-      id: 'dep-obvpm-prod',
-      name: 'obvpm-cinema-fast-v2',
-      modelId: 'wan22-obvpm-fast',
-      status: 'active',
-      endpoint: '/api/studio/v1/serverless/obvpm-cinema-fast-v2',
-      invocations24h: 34,
-      p95Ms: 41200,
-    },
-    {
-      id: 'dep-tts-dry',
-      name: 'narrator-tts-lowlatency',
-      modelId: 'qwen3-tts-voice',
-      status: 'sleeping',
-      endpoint: '/api/studio/v1/serverless/narrator-tts-lowlatency',
-      invocations24h: 118,
-      p95Ms: 1450,
-    },
-  ],
-  capsules: [
-    {
-      id: 'cap-qc-patchmax',
-      name: '362-Frame PatchMax Checker',
-      version: '1.2.0',
-      description: '自动检测 16px/32px 棋盘格与动态拖影伪影',
-      entryTool: 'patch_max_audit',
-    },
-    {
-      id: 'cap-lufs-norm',
-      name: 'Cinema -18 LUFS Audio Norm',
-      version: '1.0.4',
-      description: '保留自然呼吸间隙并统一对白响度',
-      entryTool: 'audio_loudnorm',
-    },
-  ],
+  models: structuredClone(H3_MODELS),
+  templates: structuredClone(H3_TEMPLATES),
+  deployments: structuredClone(H3_DEPLOYMENTS),
+  capsules: structuredClone(H3_DIRECTOR_CAPSULES),
+  coldStart: demoColdStart,
 };
 
 let demoSettings: SettingsData = {
@@ -625,6 +531,20 @@ export async function runDemoTool<T = unknown>(
       if (action === 'stop_runtime') {
         demoCompute.colab.runtimes = demoCompute.colab.runtimes.filter((r) => r.id !== args.runtimeId);
         return { ok: true, compute: structuredClone(demoCompute) } as T;
+      }
+      if (action === 'activate_capsule') {
+        const templateId = String(args.templateId ?? demoColdStart.activeTemplateId);
+        const cap = demoColdStart.capsules.find((c) => c.templateId === templateId || c.capsuleId === templateId);
+        if (cap) {
+          demoColdStart.activeTemplateId = cap.templateId;
+          demoColdStart.activeProfile = cap.preloadProfile ?? demoColdStart.activeProfile;
+          return {
+            ok: true,
+            message: `已激活「${cap.templateName}」冷启动胶囊 (${cap.models.length} 项权重 · ${cap.weightGb} GB · ~${cap.bootSec}s)`,
+            compute: structuredClone(demoCompute),
+          } as T;
+        }
+        return { ok: false, message: `未找到冷启动胶囊: ${templateId}`, compute: structuredClone(demoCompute) } as T;
       }
       return { ok: true, compute: structuredClone(demoCompute) } as T;
     }
@@ -739,20 +659,20 @@ export async function runDemoTool<T = unknown>(
     case 'app_studio_workflows': {
       const action = String(args.action ?? 'list');
       if (action === 'run_model') {
-        const modelId = String(args.modelId ?? 'wan22-obvpm-fast');
+        const modelId = String(args.modelId ?? 'workflow/hybrid-selflift-2x');
         const policy = String(args.policy ?? 'colab_live');
         demoRequests.requests.unshift({
           id: `req-model-${Date.now().toString().slice(-4)}`,
           product: modelId,
           model: modelId,
           status: policy === 'dry_run' ? 'succeeded' : 'queued',
-          prompt: String((args.params as Record<string, unknown> | undefined)?.prompt ?? (args.params as Record<string, unknown> | undefined)?.text ?? `Run ${modelId}`),
+          prompt: String((args.params as Record<string, unknown> | undefined)?.prompt ?? (args.params as Record<string, unknown> | undefined)?.instruction ?? (args.params as Record<string, unknown> | undefined)?.text ?? `Run ${modelId}`),
           progress: policy === 'dry_run' ? 100 : 0,
           createdAt: nowIso(),
           payload: { policy, ...(args.params as Record<string, unknown> | undefined) },
         });
       } else if (action === 'submit_task') {
-        const templateId = String(args.templateId ?? 'tpl-obvpm-extend');
+        const templateId = String(args.templateId ?? 'tpl_h3_hybrid_selflift_2x');
         const policy = String(args.policy ?? 'colab_live');
         demoRequests.tasks.unshift({
           id: `task-${Date.now().toString().slice(-4)}`,
@@ -776,12 +696,19 @@ export async function runDemoTool<T = unknown>(
         demoWorkflows.deployments.unshift({
           id: `dep-${Date.now().toString().slice(-4)}`,
           name,
-          modelId: String(args.modelId ?? 'wan22-obvpm-fast'),
+          modelId: String(args.modelId ?? 'workflow/hybrid-selflift-2x'),
           status: 'active',
-          endpoint: `/api/studio/v1/serverless/${name}`,
+          endpoint: `/api/studio/v1/deployments/${name}/inference`,
           invocations24h: 0,
           p95Ms: 1200,
         });
+      } else if (action === 'activate_capsule') {
+        const templateId = String(args.templateId ?? demoColdStart.activeTemplateId);
+        const cap = demoColdStart.capsules.find((c) => c.templateId === templateId || c.capsuleId === templateId);
+        if (cap) {
+          demoColdStart.activeTemplateId = cap.templateId;
+          demoColdStart.activeProfile = cap.preloadProfile ?? demoColdStart.activeProfile;
+        }
       }
       return structuredClone(demoWorkflows) as T;
     }

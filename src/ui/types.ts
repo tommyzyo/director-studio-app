@@ -98,6 +98,34 @@ export interface ColabPreset {
   description: string;
 }
 
+export interface ColdStartModelDep {
+  role: string;
+  filename: string;
+  classType: string;
+  inManifest: boolean;
+}
+
+export interface ColdStartCapsule {
+  capsuleId: string;
+  templateId: string;
+  templateName: string;
+  family?: string;
+  targetRuntime: 'colab_cuda_g4' | 'local_rocm';
+  baseArchiveName: string;
+  bootSec: number;
+  weightGb: number;
+  preloadProfile?: string;
+  customNodeClasses: string[];
+  models: ColdStartModelDep[];
+}
+
+export interface ColdStartState {
+  activeTemplateId: string;
+  activeProfile: string;
+  strategy: string;
+  capsules: ColdStartCapsule[];
+}
+
 export interface ComputeData {
   connection: StudioConnectionInfo;
   localGpu: LocalGpuInfo;
@@ -107,6 +135,7 @@ export interface ComputeData {
     races: ColabRace[];
     presets: ColabPreset[];
   };
+  coldStart?: ColdStartState;
 }
 
 export interface StudioRequestItem {
@@ -251,9 +280,13 @@ export interface StudioModelItem {
   id: string;
   name: string;
   family: string;
-  category: 't2v' | 'i2v' | 't2i' | 'tts' | 'upscale' | 'audio';
+  category: 'image' | 'video' | 'audio' | 't2v' | 'i2v' | 't2i' | 'tts' | 'upscale';
+  technicalEngine?: string;
   defaultBackend: ExecutionPolicy;
   vramRequiredGb?: number;
+  tags?: string[];
+  backingTemplateId?: string;
+  supportsLoras?: boolean;
   description: string;
   paramsSchema?: ModelParamField[];
 }
@@ -262,28 +295,45 @@ export interface WorkflowTemplateItem {
   id: string;
   name: string;
   category: string;
+  family?: string;
   description: string;
   stepsCount: number;
   defaultPolicy: ExecutionPolicy;
   tags?: string[];
+  coldStartCapsuleId?: string;
+  estimatedBootSec?: number;
+  weightGb?: number;
+  preloadModelsCount?: number;
+  targetRuntime?: 'colab_cuda_g4' | 'local_rocm';
 }
 
 export interface DeploymentItem {
   id: string;
   name: string;
+  slug?: string;
   modelId: string;
   status: 'active' | 'sleeping' | 'error';
   endpoint: string;
   invocations24h: number;
   p95Ms?: number;
+  computePolicy?: string;
+  colabGpuTier?: string;
+  estimatedVramGb?: number;
+  modality?: 'image' | 'video' | 'audio';
+  note?: string;
 }
 
 export interface CapsuleItem {
   id: string;
   name: string;
   version: string;
+  category?: string;
+  modality?: 'image' | 'video' | 'audio';
+  backingTarget?: string;
   description: string;
   entryTool?: string;
+  defaults?: Record<string, unknown>;
+  parameters?: string[];
 }
 
 export interface WorkflowsData {
@@ -291,6 +341,7 @@ export interface WorkflowsData {
   templates: WorkflowTemplateItem[];
   deployments: DeploymentItem[];
   capsules: CapsuleItem[];
+  coldStart?: ColdStartState;
 }
 
 export interface SettingsData {

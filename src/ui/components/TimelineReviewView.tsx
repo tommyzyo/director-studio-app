@@ -126,7 +126,12 @@ export function TimelineReviewView({
       {/* Storyboard Shots Strip */}
       <section className="ds-card ds-stack">
         <div className="ds-card-header">
-          <h2 className="ds-card-title">{t('分镜时间线与成片质检', 'Storyboard Shots & QC')}</h2>
+          <div className="ds-stack" style={{ gap: 2 }}>
+            <h2 className="ds-card-title">{t('OBVPM / Film / Vlog 分镜时间线与成片质检', 'OBVPM / Film / Vlog Storyboard & QC')}</h2>
+            <span className="ds-muted" style={{ fontSize: 11.5 }}>
+              {t('MiniMax-H3 OBVPM 时间轴（Hybrid B25-49 .mctx/.cond 非线性续写 + 3D Latent 联合超分）', 'MiniMax-H3 OBVPM Timeline (Hybrid B25-49 .mctx/.cond + 3D Latent Upscale)')}
+            </span>
+          </div>
           <span className="ds-badge">{shots.length} {t('镜头', 'Shots')}</span>
         </div>
 

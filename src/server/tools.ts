@@ -25,6 +25,7 @@ import {
   saveSettings,
   type StudioConnectionInfo,
 } from './bridge.js';
+import { H3_COLD_START_CAPSULES, type H3ColdStartCapsule } from '../shared/h3-catalog.js';
 
 export const APP_VERSION = '1.0.0';
 export const RESOURCE_URI = 'ui://director-studio/app.html';
@@ -436,18 +437,160 @@ async function fetchOverviewStructured() {
   return { conn, structured };
 }
 
+let activeColdStartTemplateId = 'tpl_h3_hybrid_selflift_2x';
+let activeColdStartProfile = 'ten_eros';
+
+const KNOWN_CAPSULE_BY_TEMPLATE = new Map<string, H3ColdStartCapsule>(
+  H3_COLD_START_CAPSULES.map((c) => [c.templateId, c]),
+);
+
+function inferExecutionPolicy(tags: string[], vramGb?: number, explicit?: unknown): 'local_gpu' | 'colab_live' | 'dry_run' {
+  if (explicit === 'local_gpu' || explicit === 'colab_live' || explicit === 'dry_run') return explicit;
+  if (explicit === 'colab_tier') return 'colab_live';
+  if (tags.some((t) => t.includes('本地直跑') || t.includes('本地 0 CCU'))) return 'local_gpu';
+  if (tags.some((t) => t.includes('云端') || t.includes('G4 热机'))) return 'colab_live';
+  if (typeof vramGb === 'number' && vramGb > 24) return 'colab_live';
+  return 'local_gpu';
+}
+
+function normalizeInputFields(rawFields: unknown) {
+  const fields = asArray<Record<string, unknown>>(rawFields);
+  return fields
+    .map((f) => {
+      const key = typeof f.key === 'string' ? f.key : '';
+      if (!key) return null;
+      const label = typeof f.label === 'string' ? f.label : key;
+      const rawType = String(f.type || 'string').toLowerCase();
+      if (rawType === 'enum' || Array.isArray(f.options)) {
+        const options = asArray<unknown>(f.options).map(String);
+        return {
+          key,
+          label,
+          type: 'select' as const,
+          defaultValue: f.defaultValue !== undefined ? String(f.defaultValue) : options[0] ?? '',
+          options,
+        };
+      }
+      if (rawType === 'boolean') {
+        return {
+          key,
+          label,
+          type: 'select' as const,
+          defaultValue: String(Boolean(f.defaultValue)),
+          options: ['true', 'false'],
+        };
+      }
+      if (rawType === 'number' || rawType === 'integer') {
+        return {
+          key,
+          label,
+          type: 'number' as const,
+          defaultValue: typeof f.defaultValue === 'number' ? f.defaultValue : Number(f.defaultValue ?? 0),
+        };
+      }
+      return {
+        key,
+        label,
+        type: 'text' as const,
+        defaultValue: f.defaultValue !== undefined ? String(f.defaultValue) : '',
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+}
+
+function buildColdStartCapsuleFromTemplate(tpl: Record<string, unknown>): H3ColdStartCapsule | null {
+  const id = String(tpl.id || tpl.slug || '');
+  if (!id) return null;
+  const known = KNOWN_CAPSULE_BY_TEMPLATE.get(id);
+  const coldStart = asRecord(tpl.coldStart);
+  const rawModels = asArray<Record<string, unknown>>(coldStart.models);
+  if (rawModels.length === 0 && !known) return null;
+
+  const models =
+    rawModels.length > 0
+      ? rawModels.map((m) => ({
+          role: String(m.role || 'model'),
+          filename: String(m.filename || ''),
+          classType: String(m.classType || 'Loader'),
+          inManifest: Boolean(m.inManifest),
+        }))
+      : known!.models;
+
+  const rawBytesSum = rawModels.reduce(
+    (sum, m) => sum + (typeof m.sizeBytes === 'number' && Number.isFinite(m.sizeBytes) ? m.sizeBytes : 0),
+    0,
+  );
+  const weightGb =
+    rawBytesSum > 0
+      ? Number((rawBytesSum / 1e9).toFixed(1))
+      : known?.weightGb ?? Number((models.length * 4.5).toFixed(1));
+
+  const tags = asArray<unknown>(tpl.tags).map(String);
+  const estimatedVram = typeof coldStart.estimatedVramGb === 'number' ? coldStart.estimatedVramGb : undefined;
+  const isLocal =
+    known?.targetRuntime === 'local_rocm' ||
+    (tags.some((t) => t.includes('本地直跑')) && !tags.some((t) => t.includes('云端 GPU 专属')) && (estimatedVram ?? 22) <= 24);
+  const targetRuntime: 'colab_cuda_g4' | 'local_rocm' = isLocal ? 'local_rocm' : 'colab_cuda_g4';
+  const baseArchiveName =
+    known?.baseArchiveName ??
+    (targetRuntime === 'local_rocm' ? 'software-fixtures.tar.gz' : 'comfyui_cuda_capsule_v1.tar.gz');
+  const bootSec = known?.bootSec ?? Math.max(45, Math.round(70 + weightGb * 1.1));
+  const customNodeClasses =
+    asArray<unknown>(coldStart.customNodeClasses).length > 0
+      ? asArray<unknown>(coldStart.customNodeClasses).map(String)
+      : known?.customNodeClasses ?? [];
+
+  return {
+    capsuleId: known?.capsuleId ?? `cap_${id}`,
+    templateId: id,
+    templateName: String(tpl.name || tpl.slug || id),
+    family: typeof tpl.family === 'string' ? tpl.family : known?.family ?? 'minimax_h3',
+    targetRuntime,
+    baseArchiveName,
+    bootSec,
+    weightGb,
+    preloadProfile:
+      typeof coldStart.preloadProfile === 'string'
+        ? coldStart.preloadProfile
+        : known?.preloadProfile ?? 'ten_eros',
+    customNodeClasses,
+    models,
+  };
+}
+
+function buildColdStartState(capsules: H3ColdStartCapsule[]) {
+  if (capsules.length > 0 && !capsules.some((c) => c.templateId === activeColdStartTemplateId)) {
+    activeColdStartTemplateId = capsules[0].templateId;
+    activeColdStartProfile = capsules[0].preloadProfile || activeColdStartProfile;
+  }
+  const active = capsules.find((c) => c.templateId === activeColdStartTemplateId);
+  return {
+    activeTemplateId: activeColdStartTemplateId,
+    activeProfile: active?.preloadProfile || activeColdStartProfile,
+    strategy: 'minimal_base_plus_per_workflow_capsule',
+    capsules,
+  };
+}
+
 async function fetchComputeStructured(force = false) {
-  const [connection, backendsRes, colabRes] = await Promise.all([
+  const [connRes, backendsRes, colabRes, templatesRes] = await Promise.allSettled([
     getConnectionInfo(),
     callStudio('GET', '/api/personal/workspace/studio/compute/backends', OP_READ),
     callStudio('POST', '/api/personal/workspace/studio/compute/colab', OP_SAVE, {
       action: 'racer_dashboard',
       force,
     }),
+    callStudio('GET', '/api/personal/workspace/templates', OP_READ),
   ]);
 
-  const bk = asRecord(backendsRes.body);
-  const db = asRecord(colabRes.body);
+  const connection: StudioConnectionInfo =
+    connRes.status === 'fulfilled'
+      ? connRes.value
+      : { mode: 'demo', label: 'Demo Sandbox', authenticated: false };
+  const bk = backendsRes.status === 'fulfilled' ? asRecord(backendsRes.value.body) : {};
+  const db = colabRes.status === 'fulfilled' ? asRecord(colabRes.value.body) : {};
+  const tBody = templatesRes.status === 'fulfilled' ? asRecord(templatesRes.value.body) : {};
+
   const detail = asRecord(db.detail);
   const racer = Object.keys(asRecord(detail.racer)).length > 0 ? asRecord(detail.racer) : db;
   const bkPool = asRecord(bk.colabPool ?? db.colabPool);
@@ -471,6 +614,16 @@ async function fetchComputeStructured(force = false) {
 
   const presets = asArray(racer.presets ?? db.presets);
 
+  const dbColdStart = asRecord(db.coldStart);
+  const derivedCapsules = asArray<Record<string, unknown>>(tBody.templates ?? tBody.items)
+    .map(buildColdStartCapsuleFromTemplate)
+    .filter((c): c is H3ColdStartCapsule => c !== null);
+
+  const coldStart =
+    asArray(dbColdStart.capsules).length > 0
+      ? dbColdStart
+      : buildColdStartState(derivedCapsules.length > 0 ? derivedCapsules : H3_COLD_START_CAPSULES);
+
   return {
     connection,
     localGpu,
@@ -480,6 +633,7 @@ async function fetchComputeStructured(force = false) {
       races,
       presets,
     },
+    coldStart,
   };
 }
 
@@ -648,25 +802,72 @@ async function fetchWorkflowsStructured() {
   const dBody = asRecord(deploymentsRes.body);
   const cBody = asRecord(capsulesRes.body);
 
-  const models = asArray<Record<string, unknown>>(mBody.models ?? mBody.items).map((m) => ({
-    ...m,
-    id: String(m.modelId || m.id || ''),
-    name: String(m.name || m.modelId || m.id || 'Model'),
-    family: String(m.family || m.provider || 'Studio'),
-    category: String(m.category || m.modality || 't2v'),
-    defaultBackend: String(m.defaultBackend || m.backend || 'local_gpu'),
-    description: String(m.description || m.summary || ''),
-  }));
+  const rawTemplates = asArray<Record<string, unknown>>(tBody.templates ?? tBody.items);
+  const capsulesFromTemplates = rawTemplates
+    .map(buildColdStartCapsuleFromTemplate)
+    .filter((c): c is H3ColdStartCapsule => c !== null);
+  const coldStartCapsuleByTemplate = new Map<string, H3ColdStartCapsule>(
+    capsulesFromTemplates.map((c) => [c.templateId, c]),
+  );
 
-  const templates = asArray<Record<string, unknown>>(tBody.templates ?? tBody.items).map((tpl) => ({
-    ...tpl,
-    id: String(tpl.id || tpl.slug || ''),
-    name: String(tpl.name || tpl.slug || tpl.id || 'Template'),
-    category: String(tpl.category || 'workflow'),
-    description: String(tpl.description || tpl.summary || ''),
-    stepsCount: Number(tpl.stepsCount ?? 1),
-    defaultPolicy: String(tpl.defaultPolicy || 'local_gpu'),
-  }));
+  const models = asArray<Record<string, unknown>>(mBody.models ?? mBody.items).map((m) => {
+    const tags = asArray<unknown>(m.tags).map(String);
+    const vramRequiredGb =
+      typeof m.vramRequiredGb === 'number'
+        ? m.vramRequiredGb
+        : typeof m.estimatedVramGb === 'number'
+          ? m.estimatedVramGb
+          : undefined;
+    const paramsSchema =
+      Array.isArray(m.paramsSchema) && m.paramsSchema.length > 0
+        ? m.paramsSchema
+        : normalizeInputFields(m.inputFields);
+    return {
+      ...m,
+      id: String(m.modelId || m.id || ''),
+      name: String(m.name || m.modelId || m.id || 'Model'),
+      family: String(m.baseModelFamily || m.family || m.provider || 'MiniMax-H3'),
+      category: String(m.category || m.modality || 'video'),
+      technicalEngine: typeof m.technicalEngine === 'string' ? m.technicalEngine : undefined,
+      vramRequiredGb,
+      tags,
+      backingTemplateId: typeof m.backingTemplateId === 'string' ? m.backingTemplateId : undefined,
+      supportsLoras: typeof m.supportsLoras === 'boolean' ? m.supportsLoras : undefined,
+      defaultBackend: inferExecutionPolicy(tags, vramRequiredGb, m.defaultBackend ?? m.backend),
+      description: String(m.description || m.summary || ''),
+      paramsSchema,
+    };
+  });
+
+  const templates = rawTemplates.map((tpl) => {
+    const id = String(tpl.id || tpl.slug || '');
+    const tags = asArray<unknown>(tpl.tags).map(String);
+    const coldCap = coldStartCapsuleByTemplate.get(id) ?? KNOWN_CAPSULE_BY_TEMPLATE.get(id);
+    const coldStartMeta = asRecord(tpl.coldStart);
+    const estimatedVram = typeof coldStartMeta.estimatedVramGb === 'number' ? coldStartMeta.estimatedVramGb : undefined;
+    return {
+      ...tpl,
+      id,
+      name: String(tpl.name || tpl.slug || id || 'Template'),
+      category: String(tpl.category || (tpl.family === 'minimax_h3' ? 'MiniMax-H3 Workflow' : tpl.family || 'workflow')),
+      family: typeof tpl.family === 'string' ? tpl.family : coldCap?.family,
+      description: String(tpl.description || tpl.summary || ''),
+      stepsCount: Number(tpl.stepsCount ?? (tpl.rawWorkflow && typeof tpl.rawWorkflow === 'object' ? Object.keys(tpl.rawWorkflow as object).length : 10)),
+      defaultPolicy:
+        typeof tpl.defaultPolicy === 'string'
+          ? (tpl.defaultPolicy as 'local_gpu' | 'colab_live' | 'dry_run')
+          : coldCap?.targetRuntime === 'colab_cuda_g4'
+            ? 'colab_live'
+            : inferExecutionPolicy(tags, estimatedVram),
+      tags,
+      coldStartCapsuleId: coldCap?.capsuleId ?? (typeof tpl.coldStartCapsuleId === 'string' ? tpl.coldStartCapsuleId : undefined),
+      estimatedBootSec: coldCap?.bootSec ?? (typeof tpl.estimatedBootSec === 'number' ? tpl.estimatedBootSec : undefined),
+      weightGb: coldCap?.weightGb ?? (typeof tpl.weightGb === 'number' ? tpl.weightGb : undefined),
+      preloadModelsCount:
+        coldCap?.models.length ?? (typeof tpl.preloadModelsCount === 'number' ? tpl.preloadModelsCount : undefined),
+      targetRuntime: coldCap?.targetRuntime ?? (tpl.targetRuntime === 'local_rocm' || tpl.targetRuntime === 'colab_cuda_g4' ? tpl.targetRuntime : undefined),
+    };
+  });
 
   const workflows = asArray<Record<string, unknown>>(wBody.workflows ?? wBody.items).map((wf) => ({
     id: String(wf.id || wf.slug || ''),
@@ -677,22 +878,37 @@ async function fetchWorkflowsStructured() {
     stepsCount: typeof wf.stepsCount === 'number' ? wf.stepsCount : undefined,
   }));
 
-  const deployments = asArray<Record<string, unknown>>(dBody.deployments ?? dBody.items).map((dep) => ({
-    ...dep,
-    id: String(dep.id || dep.slug || ''),
-    name: String(dep.name || dep.slug || dep.id || 'Deployment'),
-    modelId: String(dep.modelId || ''),
-    status: String(dep.status || 'active'),
-    endpoint: String(dep.endpoint || ''),
-    invocations24h: Number(dep.invocations24h ?? dep.requestsCount ?? 0),
-  }));
+  const deployments = asArray<Record<string, unknown>>(dBody.deployments ?? dBody.items).map((dep) => {
+    const versions = asArray<Record<string, unknown>>(dep.versions);
+    const latest = versions[0] ?? {};
+    return {
+      ...dep,
+      id: String(dep.id || dep.slug || ''),
+      name: String(dep.name || dep.slug || dep.id || 'Deployment'),
+      slug: typeof dep.slug === 'string' ? dep.slug : undefined,
+      modelId: String(dep.modelId || latest.templateId || dep.slug || ''),
+      status: String(dep.status || 'active'),
+      endpoint: String(dep.endpoint || `/api/studio/v1/deployments/${String(dep.id || dep.slug || '')}/inference`),
+      invocations24h: Number(dep.invocations24h ?? dep.requestsCount ?? 0),
+      computePolicy: typeof dep.computePolicy === 'string' ? dep.computePolicy : undefined,
+      colabGpuTier: typeof dep.colabGpuTier === 'string' ? dep.colabGpuTier : undefined,
+      estimatedVramGb: typeof dep.estimatedVramGb === 'number' ? dep.estimatedVramGb : undefined,
+      modality: typeof dep.modality === 'string' ? dep.modality : undefined,
+      note: typeof dep.note === 'string' ? dep.note : typeof latest.note === 'string' ? latest.note : undefined,
+    };
+  });
 
   const capsules = asArray<Record<string, unknown>>(cBody.capsules ?? cBody.items).map((cap) => ({
     ...cap,
     id: String(cap.id || cap.slug || ''),
     name: String(cap.name || cap.slug || cap.id || 'Capsule'),
     version: String(cap.version || '1.0.0'),
+    category: typeof cap.category === 'string' ? cap.category : undefined,
+    modality: typeof cap.modality === 'string' ? cap.modality : undefined,
+    backingTarget: typeof cap.backingTarget === 'string' ? cap.backingTarget : undefined,
     description: String(cap.description || cap.summary || ''),
+    defaults: cap.defaults && typeof cap.defaults === 'object' ? (cap.defaults as Record<string, unknown>) : undefined,
+    parameters: Array.isArray(cap.parameters) ? cap.parameters.map(String) : undefined,
   }));
 
   return {
@@ -701,6 +917,9 @@ async function fetchWorkflowsStructured() {
     workflows,
     deployments,
     capsules,
+    coldStart: buildColdStartState(
+      capsulesFromTemplates.length > 0 ? capsulesFromTemplates : H3_COLD_START_CAPSULES,
+    ),
   };
 }
 
@@ -844,6 +1063,7 @@ export function registerStudioTools(server: McpServer): void {
         count: z.number().int().min(1).max(4).optional(),
         autoMountComfy: z.boolean().optional(),
         preset: z.string().optional(),
+        templateId: z.string().optional(),
         minutes: z.number().int().min(1).max(480).optional(),
       },
       _meta: APP_ONLY_META,
@@ -865,6 +1085,23 @@ export function registerStudioTools(server: McpServer): void {
           });
         }
 
+        if (args.action === 'activate_capsule' && getTransportMode() !== 'demo') {
+          const targetId = args.templateId || String((args.payload as Record<string, unknown> | undefined)?.templateId || activeColdStartTemplateId);
+          activeColdStartTemplateId = targetId;
+          const compute = await fetchComputeStructured(false);
+          const cap = asArray<H3ColdStartCapsule>(compute.coldStart?.capsules).find((c) => c.templateId === targetId);
+          if (cap?.preloadProfile) activeColdStartProfile = cap.preloadProfile;
+          const msg = cap
+            ? `已激活「${cap.templateName}」冷启动胶囊 (${cap.models.length} 项权重 · ${cap.weightGb} GB · ~${cap.bootSec}s)`
+            : `已激活冷启动胶囊: ${targetId}`;
+          return okResult(msg, {
+            ok: true,
+            action: 'activate_capsule',
+            message: msg,
+            compute,
+          });
+        }
+
         const mergedPayload: Record<string, unknown> = {
           ...(args.payload ?? {}),
           action: args.action,
@@ -878,6 +1115,7 @@ export function registerStudioTools(server: McpServer): void {
         if (args.count !== undefined) mergedPayload.count = args.count;
         if (args.autoMountComfy !== undefined) mergedPayload.autoMountComfy = args.autoMountComfy;
         if (args.preset !== undefined) mergedPayload.preset = args.preset;
+        if (args.templateId !== undefined) mergedPayload.templateId = args.templateId;
         if (args.minutes !== undefined) mergedPayload.minutes = args.minutes;
 
         const res = await callStudio(
@@ -1172,6 +1410,7 @@ export function registerStudioTools(server: McpServer): void {
             'create_deployment',
             'delete_deployment',
             'invoke_capsule',
+            'activate_capsule',
           ])
           .optional(),
         id: z.string().optional(),
@@ -1207,7 +1446,7 @@ export function registerStudioTools(server: McpServer): void {
           }
 
           case 'run_model': {
-            const modelId = args.id || args.modelId || String(payload.modelId || 'wan2.2-ti2v-5b');
+            const modelId = args.id || args.modelId || String(payload.modelId || 'workflow/hybrid-selflift-2x');
             const endpoint =
               getTransportMode() === 'demo'
                 ? `/api/personal/workspace/studio/models/${encodeURIComponent(modelId)}/run`
@@ -1274,6 +1513,26 @@ export function registerStudioTools(server: McpServer): void {
             if (res.status >= 400) return errResult(`Capsule invoke failed (${res.status})`, asRecord(res.body));
             const data = await fetchWorkflowsStructured();
             return okResult(`Capsule "${capId}" executed.`, { lastResult: res.body, ...data });
+          }
+
+          case 'activate_capsule': {
+            const templateId = args.templateId || args.id || String(payload.templateId || activeColdStartTemplateId);
+            activeColdStartTemplateId = templateId;
+            if (getTransportMode() === 'demo') {
+              await callStudio('POST', '/api/personal/workspace/studio/compute/colab', OP_SAVE, {
+                action: 'activate_capsule',
+                templateId,
+              });
+            }
+            const data = await fetchWorkflowsStructured();
+            const cap = data.coldStart.capsules.find((c) => c.templateId === templateId || c.capsuleId === templateId);
+            if (cap?.preloadProfile) activeColdStartProfile = cap.preloadProfile;
+            return okResult(
+              cap
+                ? `Activated cold-start capsule "${cap.templateName}".`
+                : `Activated cold-start capsule "${templateId}".`,
+              { ...data },
+            );
           }
         }
       } catch (err) {

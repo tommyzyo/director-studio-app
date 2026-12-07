@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { ComputeData, OverviewData } from '../types';
 import { useI18n } from '../lib/i18n';
+import { ColdStartCapsuleCard } from './ColdStartCapsuleCard';
 
 const GPU_CHOICES = ['G4 96G', 'H100 80G', 'A100 80G', 'A100 40G', 'L4 24G', 'T4 16G'] as const;
 
@@ -450,6 +451,13 @@ export function ComputeView({
           </div>
         )}
       </section>
+
+      {/* Colab Workflow Cold-Start Capsules */}
+      <ColdStartCapsuleCard
+        coldStart={compute?.coldStart}
+        busy={busyAction === 'activate_capsule'}
+        onActivate={(templateId) => onAction('activate_capsule', { templateId })}
+      />
     </div>
   );
 }

@@ -4,6 +4,20 @@
  * is configured, so the MCP App and standalone web cockpit work interactively out of the box.
  */
 
+import {
+  H3_COLAB_PRESETS,
+  H3_COLD_START_CAPSULES,
+  H3_DEPLOYMENTS,
+  H3_DIRECTOR_CAPSULES,
+  H3_MODELS,
+  H3_TEMPLATES,
+  type H3ColdStartCapsule,
+  type H3DeploymentSpec,
+  type H3DirectorCapsuleSpec,
+  type H3ModelSpec,
+  type H3TemplateSpec,
+} from '../shared/h3-catalog.js';
+
 export type DemoHttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
 
 export interface DemoLocalGpu {
@@ -166,50 +180,10 @@ export interface DemoSupervisionNote {
   createdAt: string;
 }
 
-export interface DemoModelItem {
-  id: string;
-  name: string;
-  family: string;
-  category: 't2v' | 'i2v' | 't2i' | 'tts' | 'upscale' | 'audio';
-  defaultBackend: 'local_gpu' | 'colab_live' | 'dry_run';
-  vramRequiredGb?: number;
-  description: string;
-  paramsSchema?: Array<{
-    key: string;
-    label: string;
-    type: 'text' | 'number' | 'select';
-    defaultValue: string | number;
-    options?: string[];
-  }>;
-}
-
-export interface DemoTemplateItem {
-  id: string;
-  name: string;
-  category: string;
-  description: string;
-  stepsCount: number;
-  defaultPolicy: 'local_gpu' | 'colab_live' | 'dry_run';
-  tags?: string[];
-}
-
-export interface DemoDeploymentItem {
-  id: string;
-  name: string;
-  modelId: string;
-  status: 'active' | 'sleeping' | 'error';
-  endpoint: string;
-  invocations24h: number;
-  p95Ms?: number;
-}
-
-export interface DemoCapsuleItem {
-  id: string;
-  name: string;
-  version: string;
-  description: string;
-  entryTool?: string;
-}
+export type DemoModelItem = H3ModelSpec;
+export type DemoTemplateItem = H3TemplateSpec;
+export type DemoDeploymentItem = H3DeploymentSpec;
+export type DemoCapsuleItem = H3DirectorCapsuleSpec;
 
 export interface DemoState {
   localGpu: DemoLocalGpu;
@@ -243,34 +217,12 @@ export interface DemoState {
   workflows: Array<{ id: string; name: string; stepsCount: number; status: string }>;
   deployments: DemoDeploymentItem[];
   capsules: DemoCapsuleItem[];
+  coldStartCapsules: H3ColdStartCapsule[];
+  activeColdStartTemplateId: string;
+  activeColdStartProfile: string;
 }
 
-const PRESETS: DemoColabPreset[] = [
-  {
-    id: 'cinema_2k',
-    name: 'Cinema 2K (G4 / H100)',
-    gpus: ['G4 96G', 'H100 80G'],
-    description: 'High-VRAM 80GB+ targets for OBVPM Cinema 2K and 14B video synthesis.',
-  },
-  {
-    id: 'high_vram',
-    name: 'High VRAM Pool',
-    gpus: ['G4 96G', 'H100 80G', 'A100 80G'],
-    description: 'Broadest 80GB+ pool for fast GPU allocation.',
-  },
-  {
-    id: 'balanced',
-    name: 'Balanced (A100 40G / L4)',
-    gpus: ['A100 40G', 'L4 24G'],
-    description: 'Cost-efficient tiers for Flux RefPacks and 5B I2V clips.',
-  },
-  {
-    id: 'fast_fallback',
-    name: 'Fast Fallback (L4 / T4)',
-    gpus: ['L4 24G', 'T4 16G'],
-    description: 'Quick acquisition for captioning, TTS, and lightweight inference.',
-  },
-];
+const PRESETS: DemoColabPreset[] = structuredClone(H3_COLAB_PRESETS);
 
 function createInitialState(): DemoState {
   const now = new Date().toISOString();
@@ -288,7 +240,10 @@ function createInitialState(): DemoState {
       utilPercent: 42,
       tempC: 61,
       comfyStatus: 'online',
-      loadedModels: ['wan2.2-ti2v-5b-fp16', 'kokoro-tts-v1'],
+      loadedModels: [
+        'minimax_h3_image_pruned_int8_convrot.safetensors',
+        'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors',
+      ],
     },
     colabAccounts: [
       {
@@ -348,10 +303,10 @@ function createInitialState(): DemoState {
     requests: [
       {
         id: 'req-film-092',
-        product: 'film',
-        model: 'cinema-2k-obvpm',
+        product: 'obvpm',
+        model: 'minimax-h3-obvpm/generate',
         status: 'running',
-        prompt: 'Shot 03: Neon rain alley dolly-in, detective trench coat turning toward camera, 24fps.',
+        prompt: 'OBVPM Pin-03: 廊檐雨夜续写，Hybrid B25-49 (.mctx / .cond) 潜空间衔接，24fps.',
         progress: 68,
         durationMs: 18_400,
         createdAt: tenMinAgo,
@@ -361,39 +316,39 @@ function createInitialState(): DemoState {
       {
         id: 'req-obvpm-091',
         product: 'obvpm',
-        model: 'cinema-2k-obvpm',
+        model: 'minimax-h3-obvpm/upscale',
         status: 'succeeded',
-        prompt: 'Grand Pastel Lobby lateral tracking pan across concierge desk (2.39:1).',
+        prompt: 'OBVPM 全片 3D 潜空间联合超分 · upscale_regen_2k_ic_fast (FastVAE V2).',
         progress: 100,
         durationMs: 42_100,
         createdAt: hourAgo,
         updatedAt: tenMinAgo,
         outputUrl: '/api/personal/workspace/assets/asset-shot-02/preview',
-        payload: { projectId: 'proj-pastel-lobby', segment: 2 },
+        payload: { projectId: 'proj-pastel-lobby', segment: 2, preset: 'upscale_regen_2k_ic_fast' },
       },
       {
         id: 'req-wf-090',
         product: 'workflow',
-        model: 'seedvr2-upscale-2k',
+        model: 'workflow/hybrid-selflift-2x',
         status: 'queued',
-        prompt: 'SeedVR2 2K refinement + NR1.0 pass on Shot 01 platform arrival.',
+        prompt: 'Hybrid B25-49 SelfLift 2X 全能生产流 + 2X Detail VAE (tpl_h3_hybrid_selflift_2x).',
         progress: 0,
         createdAt: tenMinAgo,
         updatedAt: tenMinAgo,
-        payload: { templateId: 'tpl-upscale-2k', policy: 'local_gpu' },
+        payload: { templateId: 'tpl_h3_hybrid_selflift_2x', policy: 'colab_live' },
       },
       {
         id: 'req-vlog-089',
         product: 'vlog',
-        model: 'kokoro-tts-director',
+        model: 'workflow/vlog-onetake-dualres-2x',
         status: 'succeeded',
-        prompt: 'Walk-and-talk episode 04 narration + continuous 0.5s breath-gap alignment.',
+        prompt: '一镜到底口播与走路 Vlog · DualRes 22帧重叠续接 + -18 LUFS.',
         progress: 100,
         durationMs: 6_200,
         createdAt: hourAgo,
         updatedAt: hourAgo,
         outputUrl: '/api/personal/workspace/assets/asset-foley-rain/preview',
-        payload: { voice: 'af_heart', lufsTarget: -18 },
+        payload: { templateId: 'tpl_h3_hybrid_vlog_continue_2x', lufsTarget: -18 },
       },
     ],
     tasks: [
@@ -508,34 +463,34 @@ function createInitialState(): DemoState {
     ],
     loras: [
       {
-        id: 'lora-pastel-35mm',
-        name: 'Pastel 35mm Anamorphic',
-        filename: 'pastel_35mm_anamorphic_v2.safetensors',
-        baseModel: 'Wan2.2-14B',
-        sizeMb: 312,
-        triggerWords: ['35mm_pastel', 'symmetrical_pan'],
+        id: 'lora-dmad-4step',
+        name: 'DMAD 4-Step Full Critic (H3)',
+        filename: 'dmad_minimax_h3_4step_full_critic_comfyui.safetensors',
+        baseModel: 'MiniMax-H3 Hybrid B25-49',
+        sizeMb: 1866,
+        triggerWords: ['dmad_4step', 'hybrid_2x'],
         status: 'ready',
-        path: 'loras/wan22/pastel_35mm_anamorphic_v2.safetensors',
+        path: 'models/loras/dmad_minimax_h3_4step_full_critic_comfyui.safetensors',
       },
       {
-        id: 'lora-neon-rain',
-        name: 'Neon Rain Reflections',
-        filename: 'neon_rain_reflections_fp16.safetensors',
-        baseModel: 'Flux-Dev',
-        sizeMb: 184,
-        triggerWords: ['wet_asphalt', 'neon_bounce'],
+        id: 'lora-open-regen-2k',
+        name: 'Open-H3 Regenerate 2K IC Rank-21',
+        filename: 'minimax_h3_open_regenerate_2k_ic_lora_avg_rank_21_bf16.safetensors',
+        baseModel: 'MiniMax-H3 Ref2VA',
+        sizeMb: 428,
+        triggerWords: ['open_h3_ic', 'skin_detail_2k'],
         status: 'ready',
-        path: 'loras/flux/neon_rain_reflections_fp16.safetensors',
+        path: 'models/loras/minimax_h3_open_regenerate_2k_ic_lora_avg_rank_21_bf16.safetensors',
       },
       {
-        id: 'lora-handheld-vlog',
-        name: 'Natural Walk-Talk Lens',
-        filename: 'natural_selfie_24mm.safetensors',
-        baseModel: 'Wan2.2-TI2V',
-        sizeMb: 228,
-        triggerWords: ['selfie_24mm', 'natural_motion'],
+        id: 'lora-facial-realism',
+        name: 'H3 Facial Realism Close-up CP2000',
+        filename: 'minimax-h3-facial-realism-closeup-cp2000.safetensors',
+        baseModel: 'MiniMax-H3 Singularity',
+        sizeMb: 318,
+        triggerWords: ['closeup_skin', 'natural_lighting'],
         status: 'indexed',
-        path: 'loras/wan22/natural_selfie_24mm.safetensors',
+        path: 'models/loras/minimax-h3-facial-realism-closeup-cp2000.safetensors',
       },
     ],
     lastLoraScanAt: hourAgo,
@@ -707,131 +662,18 @@ function createInitialState(): DemoState {
       audioLufs: -18,
       status: 'editing',
     },
-    models: [
-      {
-        id: 'wan2.2-ti2v-5b',
-        name: 'Wan 2.2 TI2V 5B',
-        family: 'Wan 2.2',
-        category: 'i2v',
-        defaultBackend: 'local_gpu',
-        vramRequiredGb: 18,
-        description: 'Fast 24fps image-to-video synthesis optimized for 24GB local GPUs.',
-        paramsSchema: [
-          { key: 'prompt', label: 'Prompt', type: 'text', defaultValue: 'Slow cinema dolly-in, 24fps film grain' },
-          { key: 'frames', label: 'Frames', type: 'number', defaultValue: 121 },
-          { key: 'aspect', label: 'Aspect Ratio', type: 'select', defaultValue: '16:9', options: ['16:9', '2.39:1', '9:16'] },
-        ],
-      },
-      {
-        id: 'cinema-2k-obvpm',
-        name: 'OBVPM Cinema 2K Fast',
-        family: 'OBVPM',
-        category: 't2v',
-        defaultBackend: 'colab_live',
-        vramRequiredGb: 72,
-        description: 'Full-dense 2.39:1 2K cinema generator with shared-AV voice continuity.',
-        paramsSchema: [
-          { key: 'prompt', label: 'Scene Direction', type: 'text', defaultValue: 'Symmetrical lateral pan across pastel corridor' },
-          { key: 'frames', label: 'Frames', type: 'number', defaultValue: 145 },
-          { key: 'aspect', label: 'Aspect Ratio', type: 'select', defaultValue: '2.39:1', options: ['2.39:1', '16:9'] },
-        ],
-      },
-      {
-        id: 'seedvr2-upscale-2k',
-        name: 'SeedVR2 2K + NR1.0',
-        family: 'SeedVR2',
-        category: 'upscale',
-        defaultBackend: 'local_gpu',
-        vramRequiredGb: 16,
-        description: 'Temporal-consistent 2K video restoration & de-noise pass.',
-        paramsSchema: [
-          { key: 'sigma', label: 'Refine Sigma', type: 'number', defaultValue: 0.8 },
-          { key: 'nr', label: 'Noise Reduction', type: 'number', defaultValue: 1.0 },
-        ],
-      },
-      {
-        id: 'kokoro-tts-director',
-        name: 'Kokoro Narration TTS',
-        family: 'Kokoro',
-        category: 'tts',
-        defaultBackend: 'local_gpu',
-        vramRequiredGb: 4,
-        description: 'Natural conversational voice synthesis with breath-gap preservation.',
-        paramsSchema: [
-          { key: 'text', label: 'Script', type: 'text', defaultValue: 'Welcome back to the studio floor.' },
-          { key: 'voice', label: 'Voice', type: 'select', defaultValue: 'af_heart', options: ['af_heart', 'am_michael', 'bf_emma'] },
-        ],
-      },
-    ],
-    templates: [
-      {
-        id: 'tpl-upscale-2k',
-        name: 'Cinema 2K Refinement + Loudnorm',
-        category: 'postprocess',
-        description: 'Upscales clip to 2K and normalizes audio track to -18 LUFS.',
-        stepsCount: 4,
-        defaultPolicy: 'local_gpu',
-        tags: ['2k', 'seedvr2', 'loudnorm'],
-      },
-      {
-        id: 'tpl-refpack-turnaround',
-        name: 'Character RefPack 6-Angle Sheet',
-        category: 'assets',
-        description: 'Generates consistent multi-angle character turnaround locked to seed.',
-        stepsCount: 6,
-        defaultPolicy: 'colab_live',
-        tags: ['refpack', 'consistency'],
-      },
-      {
-        id: 'tpl-vlog-anchor',
-        name: 'Walk-Talk Beat Anchor Cut',
-        category: 'vlog',
-        description: 'Aligns speech cadence with stop-anchor visual framing.',
-        stepsCount: 5,
-        defaultPolicy: 'local_gpu',
-        tags: ['vlog', 'audio'],
-      },
-    ],
+    models: structuredClone(H3_MODELS),
+    templates: structuredClone(H3_TEMPLATES),
     workflows: [
-      { id: 'wf-comfy-wan-i2v', name: 'ComfyUI Wan2.2 I2V + LoRA Stack', stepsCount: 18, status: 'ready' },
-      { id: 'wf-flux-refpack', name: 'Flux RefPack Consistency Pipeline', stepsCount: 14, status: 'ready' },
+      { id: 'wf-h3-hybrid-2x', name: 'Hybrid B25-49 SelfLift 2X 全能生产流', stepsCount: 16, status: 'ready' },
+      { id: 'wf-obvpm-timeline', name: 'OBVPM Timeline (.mctx / .cond) 非线性续写与联合超分', stepsCount: 14, status: 'ready' },
+      { id: 'wf-v8d-refpacks-2k', name: 'V8d RefPacks DualRes 2K 多机位对谈流', stepsCount: 18, status: 'ready' },
     ],
-    deployments: [
-      {
-        id: 'dep-cinema-fast',
-        name: 'cinema-2k-serverless',
-        modelId: 'cinema-2k-obvpm',
-        status: 'active',
-        endpoint: '/api/studio/v1/deployments/dep-cinema-fast/run',
-        invocations24h: 37,
-        p95Ms: 4200,
-      },
-      {
-        id: 'dep-upscale-nr',
-        name: 'seedvr2-2k-worker',
-        modelId: 'seedvr2-upscale-2k',
-        status: 'sleeping',
-        endpoint: '/api/studio/v1/deployments/dep-upscale-nr/run',
-        invocations24h: 112,
-        p95Ms: 1850,
-      },
-    ],
-    capsules: [
-      {
-        id: 'cap-continuity-audit',
-        name: 'Shot Continuity Auditor',
-        version: '1.2.0',
-        description: 'Checks wardrobe, props, and eyeline consistency against active RefPack.',
-        entryTool: 'audit_continuity',
-      },
-      {
-        id: 'cap-vram-balancer',
-        name: 'Hybrid VRAM Router',
-        version: '1.0.4',
-        description: 'Recommends local 24GB vs Colab 96GB placement based on model footprint.',
-        entryTool: 'route_compute',
-      },
-    ],
+    deployments: structuredClone(H3_DEPLOYMENTS),
+    capsules: structuredClone(H3_DIRECTOR_CAPSULES),
+    coldStartCapsules: structuredClone(H3_COLD_START_CAPSULES),
+    activeColdStartTemplateId: 'tpl_h3_hybrid_selflift_2x',
+    activeColdStartProfile: 'ten_eros',
   };
 }
 
@@ -877,6 +719,12 @@ function buildRacerDashboard() {
     runtimes: state.runtimes,
     races: state.races,
     presets: PRESETS,
+    coldStart: {
+      activeTemplateId: state.activeColdStartTemplateId,
+      activeProfile: state.activeColdStartProfile,
+      strategy: 'minimal_base_plus_per_workflow_capsule',
+      capsules: state.coldStartCapsules,
+    },
   };
 }
 
@@ -984,6 +832,25 @@ function handleColabAction(body: Record<string, unknown>): { status: number; bod
       }
       rt.comfyUrl = `https://demo-tunnel.example.invalid/comfy/${rt.id}`;
       return { status: 200, body: { ok: true, runtime: rt, ...buildRacerDashboard() } };
+    }
+
+    case 'activate_capsule': {
+      const templateId = String(body.templateId || state.activeColdStartTemplateId);
+      const cap = state.coldStartCapsules.find((c) => c.templateId === templateId || c.capsuleId === templateId);
+      if (!cap) {
+        return { status: 404, body: { error: `Cold-start capsule not found: ${templateId}` } };
+      }
+      state.activeColdStartTemplateId = cap.templateId;
+      state.activeColdStartProfile = cap.preloadProfile;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          message: `已激活「${cap.templateName}」冷启动胶囊 (${cap.models.length} 项权重 · ${cap.weightGb} GB · ~${cap.bootSec}s)`,
+          activeCapsule: cap,
+          ...buildRacerDashboard(),
+        },
+      };
     }
 
     default:
@@ -1249,9 +1116,9 @@ export function handleDemoRequest(
     state.requests.unshift({
       id: reqId,
       product: 'obvpm',
-      model: 'cinema-2k-obvpm',
+      model: 'minimax-h3-obvpm/generate',
       status: 'running',
-      prompt: `OBVPM Cinema 2K produce (${String(payload.projectId || 'proj-pastel-lobby')})`,
+      prompt: `OBVPM Hybrid B25-49 produce (${String(payload.projectId || 'proj-pastel-lobby')})`,
       progress: 15,
       createdAt: now,
       updatedAt: now,
@@ -1284,9 +1151,9 @@ export function handleDemoRequest(
     state.requests.unshift({
       id: reqId,
       product: 'film',
-      model: 'cinema-2k-obvpm',
+      model: 'minimax-h3-obvpm/generate',
       status: 'running',
-      prompt: `Generate clip for ${shotId} (${projId})`,
+      prompt: `OBVPM Generate clip for ${shotId} (${projId})`,
       progress: 12,
       createdAt: now,
       updatedAt: now,
@@ -1315,9 +1182,9 @@ export function handleDemoRequest(
     state.requests.unshift({
       id: reqId,
       product: 'film',
-      model: 'seedvr2-upscale-2k',
+      model: 'minimax-h3-obvpm/upscale',
       status: 'running',
-      prompt: `SeedVR2 2K Upscale (${shotId})`,
+      prompt: `OBVPM 3D Latent 2K Upscale (${shotId})`,
       progress: 25,
       createdAt: now,
       updatedAt: now,
@@ -1330,7 +1197,7 @@ export function handleDemoRequest(
     state.requests.unshift({
       id: reqId,
       product: 'film',
-      model: 'cinema-2k-obvpm',
+      model: 'workflow/hybrid-selflift-2x',
       status: 'running',
       prompt: `Final master render (${String(payload.projectId || state.activeProjectId)})`,
       progress: 18,
@@ -1454,11 +1321,17 @@ export function handleDemoRequest(
     const created: DemoDeploymentItem = {
       id,
       name: String(payload.name || `worker-${id}`),
+      slug: String(payload.name || `worker-${id}`),
       modelId: String(payload.modelId || state.models[0].id),
       status: 'active',
-      endpoint: `/api/studio/v1/deployments/${id}/run`,
+      endpoint: `/api/studio/v1/deployments/${id}/inference`,
       invocations24h: 0,
       p95Ms: 1200,
+      computePolicy: 'colab_tier',
+      colabGpuTier: 'G4',
+      estimatedVramGb: 48,
+      modality: 'video',
+      note: 'Demo serverless deployment endpoint',
     };
     state.deployments.unshift(created);
     return { status: 200, body: { ok: true, deployment: created } };

@@ -251,25 +251,41 @@ describe('Director Studio MCP App Server (stdio + demo mode)', () => {
       name: 'app_studio_workflows',
       arguments: {
         action: 'run_model',
-        modelId: 'wan2.2-ti2v-5b',
-        policy: 'local_gpu',
-        params: { frames: 97 },
+        modelId: 'workflow/hybrid-selflift-2x',
+        policy: 'colab_live',
+        params: { durationSeconds: 6 },
       },
     });
     assert.ok(modelRun.structuredContent?.lastResult?.request?.id);
+    assert.equal(modelRun.structuredContent?.models?.length, 24);
+    assert.equal(modelRun.structuredContent?.templates?.length, 19);
+    assert.equal(modelRun.structuredContent?.capsules?.length, 5);
+    assert.equal(modelRun.structuredContent?.coldStart?.capsules?.length, 19);
 
     const createdDep = await client.callTool({
       name: 'app_studio_workflows',
-      arguments: { action: 'create_deployment', name: 'canary-worker', modelId: 'wan2.2-ti2v-5b' },
+      arguments: { action: 'create_deployment', name: 'canary-worker', modelId: 'workflow/hybrid-selflift-2x' },
     });
     const dep = createdDep.structuredContent?.deployments?.find((d) => d.name === 'canary-worker');
     assert.ok(dep);
 
     const invoked = await client.callTool({
       name: 'app_studio_workflows',
-      arguments: { action: 'invoke_capsule', capsuleId: 'cap-continuity-audit' },
+      arguments: { action: 'invoke_capsule', capsuleId: 'video.clip' },
     });
     assert.equal(invoked.structuredContent?.lastResult?.ok, true);
+
+    const activatedCompute = await client.callTool({
+      name: 'app_studio_compute_action',
+      arguments: { action: 'activate_capsule', templateId: 'tpl_minimax_h3_obvpm_upscale' },
+    });
+    assert.equal(activatedCompute.structuredContent?.compute?.coldStart?.activeTemplateId, 'tpl_minimax_h3_obvpm_upscale');
+
+    const activatedWf = await client.callTool({
+      name: 'app_studio_workflows',
+      arguments: { action: 'activate_capsule', templateId: 'tpl_8e935428e9' },
+    });
+    assert.equal(activatedWf.structuredContent?.coldStart?.activeTemplateId, 'tpl_8e935428e9');
   });
 
   it('persists settings in DIRECTOR_STUDIO_APP_DATA_DIR', async () => {
