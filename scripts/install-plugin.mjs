@@ -243,9 +243,10 @@ function maskSecret(key, value) {
 function buildTargetMcpConfig(targetDir, options) {
   const templatePath = path.join(REPO_ROOT, 'mcp_config.json');
   const config = JSON.parse(fs.readFileSync(templatePath, 'utf8'));
-  const serverEntry = config.mcpServers?.['director-studio-app'];
+  const serverKey = Object.keys(config.mcpServers || {})[0] || 'ds';
+  const serverEntry = config.mcpServers?.[serverKey];
   if (!serverEntry) {
-    throw new Error('mcp_config.json is missing mcpServers["director-studio-app"]');
+    throw new Error(`mcp_config.json is missing mcpServers["${serverKey}"]`);
   }
 
   let preservedEnv = {};
@@ -253,7 +254,10 @@ function buildTargetMcpConfig(targetDir, options) {
   if (options.keepEnv && fs.existsSync(targetConfigPath)) {
     try {
       const existing = JSON.parse(fs.readFileSync(targetConfigPath, 'utf8'));
-      preservedEnv = existing?.mcpServers?.['director-studio-app']?.env || {};
+      preservedEnv =
+        existing?.mcpServers?.[serverKey]?.env ||
+        existing?.mcpServers?.['director-studio-app']?.env ||
+        {};
     } catch {
       preservedEnv = {};
     }
@@ -265,7 +269,7 @@ function buildTargetMcpConfig(targetDir, options) {
     ...options.envOverrides,
   };
 
-  return config;
+  return { config, serverKey };
 }
 
 function replaceDir(srcSubpath, destDir) {
@@ -293,10 +297,10 @@ function main() {
   replaceDir('dist', path.join(options.target, 'dist'));
   replaceDir('skills', path.join(options.target, 'skills'));
 
-  const targetMcpConfig = buildTargetMcpConfig(options.target, options);
+  const { config: targetMcpConfig, serverKey } = buildTargetMcpConfig(options.target, options);
   const targetMcpPath = path.join(options.target, 'mcp_config.json');
   const hasSecret = Object.keys(
-    targetMcpConfig.mcpServers['director-studio-app'].env || {},
+    targetMcpConfig.mcpServers[serverKey].env || {},
   ).some((key) => SECRET_ENV_KEYS.has(key));
   fs.writeFileSync(
     targetMcpPath,
@@ -309,7 +313,7 @@ function main() {
     copiedDepsCount = copyProdDependencies(options.target);
   }
 
-  const finalEnv = targetMcpConfig.mcpServers['director-studio-app'].env || {};
+  const finalEnv = targetMcpConfig.mcpServers[serverKey].env || {};
   console.log('Director Studio plugin installed successfully.');
   console.log(`Target: ${options.target}`);
   console.log('Installed artifacts:');

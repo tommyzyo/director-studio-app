@@ -117,15 +117,44 @@ describe('Security & Quality Gates', () => {
     assert.deepEqual(violations, [], `Security gate violations:\n${violations.join('\n')}`);
   });
 
-  it('validates plugin.json and mcp_config.json cleanliness', async () => {
+  it('validates plugin.json, mcp_config.json, and Antigravity 64-char prefixed tool name limit', async () => {
     const pluginJson = JSON.parse(await fs.readFile(path.join(repoRoot, 'plugin.json'), 'utf-8'));
     assert.equal(pluginJson.name, 'director-studio-app');
     assert.ok(pluginJson.version);
 
     const mcpConfig = JSON.parse(await fs.readFile(path.join(repoRoot, 'mcp_config.json'), 'utf-8'));
-    const serverCfg = mcpConfig.mcpServers?.['director-studio-app'];
-    assert.ok(serverCfg, 'mcp_config.json must define director-studio-app server');
+    const serverKeys = Object.keys(mcpConfig.mcpServers ?? {});
+    assert.equal(serverKeys.length, 1, 'mcp_config.json must define exactly one MCP server entry');
+    const serverKey = serverKeys[0];
+    const serverCfg = mcpConfig.mcpServers[serverKey];
+    assert.ok(serverCfg, 'mcp_config.json must define server configuration');
     assert.equal(serverCfg.command, 'node');
     assert.deepEqual(serverCfg.args, ['${PLUGIN_ROOT}/dist/server.mjs']);
+
+    // Antigravity validates `mcp_<pluginName>_<serverKey>_<toolName>` against `/^[a-zA-Z0-9_-]{1,64}$/`
+    // and silently disables any tool whose prefixed name exceeds 64 characters!
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(repoRoot, 'dist', 'server.mjs')],
+      env: { ...process.env, DIRECTOR_STUDIO_MODE: 'demo' },
+    });
+    const client = new Client({ name: 'gate-tool-len', version: '1.0.0' }, { capabilities: {} });
+    await client.connect(transport);
+    try {
+      const { tools } = await client.listTools();
+      assert.ok(tools.length >= 47, `Expected >= 47 tools, got ${tools.length}`);
+      const violations = [];
+      for (const tool of tools) {
+        const prefixed = `mcp_${pluginJson.name}_${serverKey}_${tool.name}`;
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(prefixed)) {
+          violations.push(`${prefixed} (len=${prefixed.length} > 64)`);
+        }
+      }
+      assert.deepEqual(violations, [], `Antigravity 64-char prefixed tool-name violations:\n${violations.join('\n')}`);
+    } finally {
+      await client.close();
+    }
   });
 });
