@@ -175,14 +175,29 @@ export function RequestsView({
                     </div>
                   )}
 
+                  {!expanded && req.outputUrl?.startsWith('data:image/') && (
+                    <div className="ds-thumb" style={{ maxWidth: 240 }}>
+                      <img src={req.outputUrl} alt={`${req.id} preview`} />
+                    </div>
+                  )}
+
                   {expanded && (
                     <div className="ds-stack" style={{ gap: 8 }}>
                       {req.outputUrl && (
-                        <div className="ds-thumb" style={{ maxWidth: 320 }}>
+                        <div className="ds-thumb" style={{ maxWidth: 360 }}>
                           <img src={req.outputUrl} alt={`${req.id} preview`} />
                         </div>
                       )}
-                      <pre className="ds-pre">{JSON.stringify(req, null, 2)}</pre>
+                      <pre className="ds-pre">
+                        {JSON.stringify(
+                          req,
+                          (_k, v) =>
+                            typeof v === 'string' && v.startsWith('data:image/')
+                              ? `${v.slice(0, 32)}... [inline thumbnail]`
+                              : v,
+                          2,
+                        )}
+                      </pre>
                     </div>
                   )}
                 </article>

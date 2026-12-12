@@ -858,7 +858,7 @@ async function fetchRequestsStructured(filters: {
 } = {}) {
   const mode = await isProxiedMode();
   if (mode === 'standalone') {
-    return studioWorkspace.listRequests(filters);
+    return studioWorkspace.listRequests(filters, { includeInlinePreviews: true });
   }
 
   const [reqBody, taskBody] = await settleBodies([
@@ -880,7 +880,7 @@ async function fetchRequestsStructured(filters: {
 async function fetchAssetsStructured(filters: { kind?: string; search?: string } = {}) {
   const mode = await isProxiedMode();
   if (mode === 'standalone') {
-    return studioWorkspace.listAssetsData(filters);
+    return studioWorkspace.listAssetsData(filters, { includeInlinePreviews: true });
   }
 
   const [aBody, rBody, lBody, sBody] = await settleBodies([
@@ -956,7 +956,7 @@ async function fetchAssetsStructured(filters: { kind?: string; search?: string }
 async function fetchTimelineStructured(projectId?: string) {
   const mode = await isProxiedMode();
   if (mode === 'standalone') {
-    return studioWorkspace.getTimelineData(projectId);
+    return studioWorkspace.getTimelineData(projectId, undefined, { includeInlinePreviews: true });
   }
 
   const isDemo = mode === 'demo';
@@ -1827,7 +1827,7 @@ export function registerStudioTools(server: McpServer): void {
             if (!args.id) return errResult('id is required');
             await studioWorkspace.cancelRequest(args.id);
           }
-          const list = await studioWorkspace.listRequests(args);
+          const list = await studioWorkspace.listRequests(args, { includeInlinePreviews: true });
           return okResult('Requests loaded.', list);
         }
 
@@ -1913,26 +1913,35 @@ export function registerStudioTools(server: McpServer): void {
         if (mode === 'standalone') {
           switch (action) {
             case 'list':
-              return okResult('Assets & RefPacks loaded.', await studioWorkspace.listAssetsData({ kind: args.kind, search: args.search }));
+              return okResult(
+                'Assets & RefPacks loaded.',
+                await studioWorkspace.listAssetsData({ kind: args.kind, search: args.search }, { includeInlinePreviews: true }),
+              );
             case 'upload': {
               const asset = await studioWorkspace.uploadAsset(payload as { name?: string; kind?: string; tags?: string[] });
-              return okResult('Asset created.', { asset, ...(await studioWorkspace.listAssetsData()) });
+              return okResult('Asset created.', {
+                asset,
+                ...(await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true })),
+              });
             }
             case 'update': {
               if (!args.id) return errResult('id is required');
               const asset = await studioWorkspace.updateAsset(args.id, { name: args.name, tags: args.tags });
-              return okResult('Asset updated.', { asset, ...(await studioWorkspace.listAssetsData()) });
+              return okResult('Asset updated.', {
+                asset,
+                ...(await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true })),
+              });
             }
             case 'delete': {
               if (!args.id) return errResult('id is required');
               await studioWorkspace.deleteAsset(args.id);
-              return okResult('Asset deleted.', await studioWorkspace.listAssetsData());
+              return okResult('Asset deleted.', await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true }));
             }
             case 'scan_loras': {
               await studioWorkspace.scanOrUpdateLoras({
                 scanDir: typeof payload.scanDir === 'string' ? payload.scanDir : undefined,
               });
-              return okResult('LoRA scan completed.', await studioWorkspace.listAssetsData());
+              return okResult('LoRA scan completed.', await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true }));
             }
             case 'refpacks_action': {
               const res = await studioWorkspace.manageRefPacks({
@@ -1940,11 +1949,14 @@ export function registerStudioTools(server: McpServer): void {
                 ...(args.id ? { id: args.id } : {}),
                 action: args.refpackAction ?? args.op ?? payload.action ?? 'create',
               });
-              return okResult('RefPack updated.', { ...res, ...(await studioWorkspace.listAssetsData()) });
+              return okResult('RefPack updated.', {
+                ...res,
+                ...(await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true })),
+              });
             }
             case 'cache_cleanup': {
               await studioWorkspace.cleanupCache();
-              return okResult('Storage cache cleaned.', await studioWorkspace.listAssetsData());
+              return okResult('Storage cache cleaned.', await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true }));
             }
           }
         }
@@ -2110,7 +2122,7 @@ export function registerStudioTools(server: McpServer): void {
         if (mode === 'standalone') {
           switch (action) {
             case 'list':
-              return okResult('Timeline loaded.', await studioWorkspace.getTimelineData(args.projectId));
+              return okResult('Timeline loaded.', await studioWorkspace.getTimelineData(args.projectId, undefined, { includeInlinePreviews: true }));
             case 'create_project': {
               const id = args.projectId || args.title || 'project_new';
               await studioWorkspace.createOrDeleteObvpmProject({

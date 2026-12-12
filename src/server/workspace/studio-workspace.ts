@@ -25,6 +25,7 @@ import {
   type H3TemplateSpec,
 } from '../../shared/h3-catalog.js';
 import { backendRegistry } from '../backends/backend-registry.js';
+import { inferMimeFromFilename } from '../backends/comfyui-client.js';
 import { callStudioAdapter } from '../bridge.js';
 import {
   normalizeRefPackSlots,
@@ -223,6 +224,95 @@ export class StudioWorkspace {
 
   private get catalogOverlayPath(): string {
     return path.join(this.wsDir, 'catalog-overlay.json');
+  }
+
+  /**
+   * Build a compact cached JPEG data URL (<= 38 KiB binary / <= 51 KB base64) for UI list views
+   * so thumbnails render immediately without any extra `tools/call` round-trips or path arguments.
+   */
+  private async buildInlineThumbDataUrl(pathOrUrl?: string): Promise<string | undefined> {
+    const trimmed = pathOrUrl?.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith('data:image/')) return trimmed;
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return undefined;
+
+    const allowedRoot = path.resolve(resolvePluginDataDir());
+    const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(allowedRoot, trimmed);
+    if (!resolved.startsWith(`${allowedRoot}${path.sep}`) || !fsSync.existsSync(resolved)) {
+      return undefined;
+    }
+
+    const mime = inferMimeFromFilename(resolved);
+    const isImage = mime.startsWith('image/');
+    const isVideo = mime.startsWith('video/');
+    if (!isImage && !isVideo) return undefined;
+
+    try {
+      const stat = await fs.stat(resolved);
+      if (isImage && stat.size <= 36 * 1024) {
+        const raw = await fs.readFile(resolved);
+        return `data:${mime};base64,${raw.toString('base64')}`;
+      }
+
+      const thumbsDir = await ensurePrivateDir(path.join(this.wsDir, '.thumbs'), 0o700);
+      const cacheKey = crypto
+        .createHash('sha1')
+        .update(`inline520:${resolved}:${stat.size}:${stat.mtimeMs}`)
+        .digest('hex')
+        .slice(0, 16);
+      const thumbPath = path.join(thumbsDir, `${cacheKey}.jpg`);
+
+      if (!fsSync.existsSync(thumbPath)) {
+        const tiers = [
+          { dim: 520, q: 54, ffQ: '7' },
+          { dim: 380, q: 44, ffQ: '11' },
+        ];
+        for (const tier of tiers) {
+          let ok = false;
+          if (isImage && process.platform === 'darwin') {
+            try {
+              await execFileAsync('/usr/bin/sips', [
+                '-Z',
+                String(tier.dim),
+                '-s',
+                'format',
+                'jpeg',
+                '-s',
+                'formatOptions',
+                String(tier.q),
+                resolved,
+                '--out',
+                thumbPath,
+              ]);
+              ok = fsSync.existsSync(thumbPath);
+            } catch {
+              ok = false;
+            }
+          }
+          if (!ok) {
+            await execFileAsync('ffmpeg', [
+              '-y',
+              '-i',
+              resolved,
+              '-frames:v',
+              '1',
+              '-vf',
+              `scale='min(${tier.dim},iw)':-2`,
+              '-q:v',
+              tier.ffQ,
+              thumbPath,
+            ]);
+          }
+          const st = await fs.stat(thumbPath);
+          if (st.size <= 38 * 1024) break;
+        }
+      }
+
+      const buf = await fs.readFile(thumbPath);
+      return `data:image/jpeg;base64,${buf.toString('base64')}`;
+    } catch {
+      return undefined;
+    }
   }
 
   // ==========================================================================
@@ -444,12 +534,15 @@ export class StudioWorkspace {
   // Requests & Async Execution Queue
   // ==========================================================================
 
-  async listRequests(filters?: {
-    status?: string;
-    product?: string;
-    search?: string;
-    limit?: number;
-  }): Promise<{ requests: WorkspaceRequestRecord[]; tasks: Array<Record<string, unknown>> }> {
+  async listRequests(
+    filters?: {
+      status?: string;
+      product?: string;
+      search?: string;
+      limit?: number;
+    },
+    options?: { includeInlinePreviews?: boolean },
+  ): Promise<{ requests: WorkspaceRequestRecord[]; tasks: Array<Record<string, unknown>> }> {
     let list = await readJsonFile<WorkspaceRequestRecord[]>(this.requestsPath, []);
     if (filters?.status && filters.status !== 'all') {
       list = list.filter((r) => r.status === filters.status);
@@ -467,6 +560,25 @@ export class StudioWorkspace {
       );
     }
     const limited = list.slice(0, filters?.limit ?? 50);
+
+    if (options?.includeInlinePreviews) {
+      let budgetChars = 68_000;
+      const enriched: WorkspaceRequestRecord[] = [];
+      for (const item of limited) {
+        const src = item.outputPath || item.outputUrl;
+        if (src && budgetChars > 4_000) {
+          const inlineUrl = await this.buildInlineThumbDataUrl(src);
+          if (inlineUrl && inlineUrl.length <= budgetChars) {
+            budgetChars -= inlineUrl.length;
+            enriched.push({ ...item, outputUrl: inlineUrl });
+            continue;
+          }
+        }
+        enriched.push(item);
+      }
+      return { requests: enriched, tasks: [] };
+    }
+
     return { requests: limited, tasks: [] };
   }
 
@@ -720,7 +832,10 @@ export class StudioWorkspace {
   // Assets, LoRAs & RefPacks
   // ==========================================================================
 
-  async listAssetsData(filters?: { kind?: string; search?: string }): Promise<{
+  async listAssetsData(
+    filters?: { kind?: string; search?: string },
+    options?: { includeInlinePreviews?: boolean },
+  ): Promise<{
     assets: WorkspaceAssetRecord[];
     refpacks: WorkspaceRefPackRecord[];
     loras: WorkspaceLoraRecord[];
@@ -741,6 +856,24 @@ export class StudioWorkspace {
 
     const totalBytes = assets.reduce((s, a) => s + (a.sizeBytes ?? 0), 0);
     const usedGb = Number((totalBytes / 1024 ** 3).toFixed(2));
+
+    if (options?.includeInlinePreviews) {
+      let budgetChars = 68_000;
+      const enriched: WorkspaceAssetRecord[] = [];
+      for (const a of assets) {
+        const src = a.path || a.url;
+        if (src && budgetChars > 4_000) {
+          const inlineUrl = await this.buildInlineThumbDataUrl(src);
+          if (inlineUrl && inlineUrl.length <= budgetChars) {
+            budgetChars -= inlineUrl.length;
+            enriched.push({ ...a, url: inlineUrl });
+            continue;
+          }
+        }
+        enriched.push(a);
+      }
+      assets = enriched;
+    }
 
     return {
       assets,
@@ -1037,7 +1170,11 @@ export class StudioWorkspace {
     return [starter];
   }
 
-  async getTimelineData(projectId?: string, branch?: string): Promise<{
+  async getTimelineData(
+    projectId?: string,
+    branch?: string,
+    options?: { includeInlinePreviews?: boolean },
+  ): Promise<{
     projects: Array<{ id: string; title: string; mode: 'obvpm' | 'film' | 'vlog'; status: string }>;
     activeProjectId: string;
     activeBranch: string;
@@ -1047,7 +1184,26 @@ export class StudioWorkspace {
     const projects = await this.ensureProjectsLoaded();
     const active = (projectId ? projects.find((p) => p.id === projectId) : undefined) ?? projects[0];
     const br = branch && active.branches[branch] ? branch : active.activeBranch;
-    const shots = active.branches[br] ?? [];
+    let shots = active.branches[br] ?? [];
+
+    if (options?.includeInlinePreviews && shots.length > 0) {
+      let budgetChars = 68_000;
+      const enriched: WorkspaceShotRecord[] = [];
+      for (const s of shots) {
+        const src = s.previewUrl || s.clipPath;
+        if (src && budgetChars > 4_000) {
+          const inlineUrl = await this.buildInlineThumbDataUrl(src);
+          if (inlineUrl && inlineUrl.length <= budgetChars) {
+            budgetChars -= inlineUrl.length;
+            enriched.push({ ...s, previewUrl: inlineUrl });
+            continue;
+          }
+        }
+        enriched.push(s);
+      }
+      shots = enriched;
+    }
+
     return {
       projects: projects.map((p) => ({ id: p.id, title: p.title, mode: p.mode, status: p.status })),
       activeProjectId: active.id,

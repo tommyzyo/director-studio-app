@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
@@ -43,6 +43,9 @@ export function AssetsRefPacksView({
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [previews, setPreviews] = useState<Record<string, string>>({});
+  const [zoomItem, setZoomItem] = useState<{ title: string; src: string } | null>(null);
+  const zoomDialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
   const [newAssetName, setNewAssetName] = useState('');
   const [newAssetKind, setNewAssetKind] = useState<'image' | 'video' | 'audio' | 'ref'>('image');
 
@@ -72,15 +75,36 @@ export function AssetsRefPacksView({
     setSelectedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handlePreview = async (id: string, urlOrPath?: string) => {
+  const openZoomModal = (title: string, src: string) => {
+    setZoomItem({ title, src });
+    window.requestAnimationFrame(() => {
+      if (zoomDialogRef.current && !zoomDialogRef.current.open) {
+        zoomDialogRef.current.showModal();
+      }
+    });
+  };
+
+  const closeZoomModal = () => {
+    if (zoomDialogRef.current?.open) {
+      zoomDialogRef.current.returnValue = '';
+      zoomDialogRef.current.close();
+    }
+  };
+
+  const handlePreview = async (id: string, name: string, urlOrPath?: string) => {
     if (!urlOrPath) return;
     if (urlOrPath.startsWith('data:')) {
       setPreviews((prev) => ({ ...prev, [id]: urlOrPath }));
+      openZoomModal(name, urlOrPath);
       return;
     }
-    const res = await onPreviewMedia(urlOrPath);
+    const cleanRef = urlOrPath.includes('/workspace/')
+      ? urlOrPath.slice(urlOrPath.indexOf('/workspace/') + 1)
+      : urlOrPath;
+    const res = await onPreviewMedia(cleanRef);
     if (res.dataUrl) {
       setPreviews((prev) => ({ ...prev, [id]: res.dataUrl! }));
+      openZoomModal(name, res.dataUrl);
     }
   };
 
@@ -201,7 +225,13 @@ export function AssetsRefPacksView({
                 const checked = Boolean(selectedIds[asset.id]);
                 return (
                   <article key={asset.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
-                    <div className="ds-thumb">
+                    <div
+                      className="ds-thumb"
+                      style={{ cursor: previewSrc ? 'zoom-in' : undefined }}
+                      onClick={() => {
+                        if (previewSrc) openZoomModal(asset.name, previewSrc);
+                      }}
+                    >
                       {previewSrc ? (
                         <img src={previewSrc} alt={asset.name} />
                       ) : (
@@ -239,7 +269,7 @@ export function AssetsRefPacksView({
                         type="button"
                         className="ds-btn"
                         disabled={!asset.url && !asset.path}
-                        onClick={() => handlePreview(asset.id, asset.url || asset.path)}
+                        onClick={() => handlePreview(asset.id, asset.name, previewSrc || asset.url || asset.path)}
                       >
                         <Eye size={13} aria-hidden="true" />
                         <span>{t('预览', 'Preview')}</span>
@@ -383,6 +413,52 @@ export function AssetsRefPacksView({
           )}
         </section>
       )}
+
+      <dialog
+        ref={zoomDialogRef}
+        className="ds-dialog"
+        style={{ width: 'min(860px, calc(100vw - 24px))' }}
+        aria-labelledby="asset-zoom-dialog-title"
+        {...({ closedby: 'any' } as Record<string, unknown>)}
+        onPointerDown={(e) => {
+          if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+            const r = e.currentTarget.getBoundingClientRect();
+            pressedOutsideRef.current =
+              e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          }
+        }}
+        onPointerUp={(e) => {
+          if (
+            typeof HTMLDialogElement !== 'undefined' &&
+            !('closedBy' in HTMLDialogElement.prototype) &&
+            pressedOutsideRef.current
+          ) {
+            const r = e.currentTarget.getBoundingClientRect();
+            const outside =
+              e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+            if (outside) closeZoomModal();
+          }
+          pressedOutsideRef.current = false;
+        }}
+      >
+        <div className="ds-between">
+          <h1 id="asset-zoom-dialog-title" className="ds-dialog-title">
+            {zoomItem?.title || t('素材预览', 'Asset Preview')}
+          </h1>
+          <button type="button" className="ds-btn" autoFocus onClick={closeZoomModal}>
+            {t('关闭', 'Close')}
+          </button>
+        </div>
+        {zoomItem?.src && (
+          <div style={{ display: 'grid', placeItems: 'center', background: '#050507', borderRadius: 8, overflow: 'hidden' }}>
+            <img
+              src={zoomItem.src}
+              alt={zoomItem.title}
+              style={{ maxWidth: '100%', maxHeight: 'calc(100vh - 140px)', objectFit: 'contain', display: 'block' }}
+            />
+          </div>
+        )}
+      </dialog>
     </div>
   );
 }
