@@ -5,13 +5,17 @@
  *  - Persisted UI cockpit settings
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Agent, fetch as undiciFetch } from 'undici';
+
+const execFileAsync = promisify(execFile);
 import { z } from 'zod';
 import type { StudioApiBackendConfig } from './backends/backend-registry.js';
 import { backendRegistry } from './backends/backend-registry.js';
@@ -617,18 +621,68 @@ export async function fetchMediaPreviewDataUrl(mediaPathOrUrl: string): Promise<
     if (resolved.startsWith(`${allowedRoot}${path.sep}`)) {
       try {
         const stat = await fs.stat(resolved);
-        if (stat.size > MAX_MEDIA_BYTES) {
-          return { error: `Preview exceeds 1.5 MiB limit (${stat.size} bytes)` };
-        }
         const mimeType = inferMimeFromFilename(resolved);
-        if (!mimeType.startsWith('image/')) {
-          return { error: `Preview is not an image (${mimeType})` };
+        const isImage = mimeType.startsWith('image/');
+        const isVideo = mimeType.startsWith('video/');
+
+        if (!isImage && !isVideo) {
+          return { error: `Preview is not an image or video (${mimeType})` };
         }
-        const buf = await fs.readFile(resolved);
+
+        if (isImage && stat.size <= MAX_MEDIA_BYTES) {
+          const buf = await fs.readFile(resolved);
+          return {
+            dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+            mimeType,
+            bytes: buf.byteLength,
+          };
+        }
+
+        // Auto-downscale high-res 4MP/8K images or extract video poster frame into <= 1.5 MiB JPEG cache
+        const thumbsDir = path.join(allowedRoot, 'workspace', '.thumbs');
+        await fs.mkdir(thumbsDir, { recursive: true, mode: 0o700 });
+        const cacheKey = crypto
+          .createHash('sha1')
+          .update(`${resolved}:${stat.size}:${stat.mtimeMs}`)
+          .digest('hex')
+          .slice(0, 16);
+        const thumbPath = path.join(thumbsDir, `${cacheKey}.jpg`);
+
+        if (!fsSync.existsSync(thumbPath)) {
+          let generated = false;
+          if (isImage && process.platform === 'darwin') {
+            try {
+              await execFileAsync('sips', ['-Z', '960', '-s', 'format', 'jpeg', '-s', 'formatOptions', '80', resolved, '--out', thumbPath]);
+              generated = fsSync.existsSync(thumbPath);
+            } catch {
+              generated = false;
+            }
+          }
+          if (!generated) {
+            await execFileAsync('ffmpeg', [
+              '-y',
+              '-i',
+              resolved,
+              '-frames:v',
+              '1',
+              '-vf',
+              "scale='min(960,iw)':-2",
+              '-q:v',
+              '4',
+              thumbPath,
+            ]);
+          }
+        }
+
+        const thumbStat = await fs.stat(thumbPath);
+        if (thumbStat.size > MAX_MEDIA_BYTES) {
+          return { error: `Downscaled preview still exceeds 1.5 MiB (${thumbStat.size} bytes)` };
+        }
+        const thumbBuf = await fs.readFile(thumbPath);
         return {
-          dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
-          mimeType,
-          bytes: buf.byteLength,
+          dataUrl: `data:image/jpeg;base64,${thumbBuf.toString('base64')}`,
+          mimeType: 'image/jpeg',
+          bytes: thumbBuf.byteLength,
         };
       } catch (err) {
         return { error: `Local preview read failed: ${(err as Error).message}` };

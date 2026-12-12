@@ -77,8 +77,9 @@ function parseAspectDimensions(aspect: unknown, megapixels = 4, isVideo = false)
 
   const targetPixels = Math.max(1.0, Math.min(34.0, Number(megapixels || 4.0))) * 1_000_000;
   const scale = Math.sqrt(targetPixels / (rw * rh));
-  const width = Math.max(512, Math.round((rw * scale) / 16) * 16);
-  const height = Math.max(512, Math.round((rh * scale) / 16) * 16);
+  // MiniMaxH3ImageConditioning enforces step=32 alignment for width and height.
+  const width = Math.max(512, Math.round((rw * scale) / 32) * 32);
+  const height = Math.max(512, Math.round((rh * scale) / 32) * 32);
   return { width, height };
 }
 
@@ -186,14 +187,22 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
   const negativePrompt = String(params.negativePrompt ?? '');
   const steps = Number(params.steps ?? (modality === 'image' ? 6 : 9));
 
+  const isFlux = opts.modelId?.startsWith('flux-') ?? false;
   const graph: Record<string, Record<string, unknown>> = {
     '1': {
       class_type: 'UNETLoader',
-      inputs: { unet_name: unetModel, weight_dtype: 'default' },
+      inputs: {
+        unet_name: isFlux ? 'flux1-dev-fp8.safetensors' : unetModel,
+        weight_dtype: 'default',
+      },
     },
     '2': {
       class_type: 'CLIPLoader',
-      inputs: { clip_name: clipModel, type: 'minimax_h3' },
+      inputs: {
+        clip_name: clipModel,
+        type: isFlux ? 'flux2' : 'minimax',
+        device: 'default',
+      },
     },
     '3': {
       class_type: 'VAELoader',
@@ -223,51 +232,65 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     clipRef = [nid, 1];
   }
 
-  // Positive & Negative text conditioning
-  graph['4'] = {
-    class_type: 'CLIPTextEncode',
-    inputs: { text: promptText, clip: clipRef },
-  };
-  graph['5'] = {
-    class_type: 'CLIPTextEncode',
-    inputs: { text: negativePrompt, clip: clipRef },
-  };
-
-  let positiveRef: [string, number] = ['4', 0];
-
-  // Inject RefPacks / Scene References when provided
   const slots = normalizeRefPackSlots(opts.refPacks);
-  if (opts.sceneFilename || slots.length > 0) {
-    const rpNodeId = String(nextNodeId++);
-    graph[rpNodeId] = {
-      class_type: 'BExplainsRefPackToH3',
-      inputs: {
-        positive: positiveRef,
-        ...(opts.sceneFilename ? { scene_filename: opts.sceneFilename } : {}),
-        ...(slots.length > 0 ? { refpack_slots_json: JSON.stringify(slots) } : {}),
-      },
-    };
-    positiveRef = [rpNodeId, 0];
-  }
 
-  if (modality === 'image') {
+  if (modality === 'image' && !isFlux) {
     const mp = Number(params.megapixels ?? (opts.modelId === 'p-h3-image/8k' ? 33.2 : 4.0));
     const { width, height } =
       typeof params.width === 'number' && typeof params.height === 'number'
-        ? { width: Number(params.width), height: Number(params.height) }
+        ? {
+            width: Math.max(512, Math.round(Number(params.width) / 32) * 32),
+            height: Math.max(512, Math.round(Number(params.height) / 32) * 32),
+          }
         : parseAspectDimensions(params.aspect_ratio ?? params.target_aspect_ratio ?? '16:9', mp, false);
 
+    const condInputs: Record<string, unknown> = {
+      clip: clipRef,
+      vae: ['3', 0],
+      prompt: promptText,
+      width,
+      height,
+    };
+
+    if (typeof params.referenceImage === 'string' && params.referenceImage.trim()) {
+      const loadId = String(nextNodeId++);
+      graph[loadId] = {
+        class_type: 'LoadImage',
+        inputs: { image: params.referenceImage.trim() },
+      };
+      condInputs.image_1 = [loadId, 0];
+    }
+
+    graph['5'] = {
+      class_type: 'MiniMaxH3ImageConditioning',
+      inputs: condInputs,
+    };
+    let imgPosRef: [string, number] = ['5', 0];
+
+    if (opts.sceneFilename || slots.length > 0) {
+      const rpNodeId = String(nextNodeId++);
+      graph[rpNodeId] = {
+        class_type: 'BExplainsRefPackToH3',
+        inputs: {
+          positive: imgPosRef,
+          ...(opts.sceneFilename ? { scene_filename: opts.sceneFilename } : {}),
+          ...(slots.length > 0 ? { refpack_slots_json: JSON.stringify(slots) } : {}),
+        },
+      };
+      imgPosRef = [rpNodeId, 0];
+    }
+
     graph['6'] = {
-      class_type: 'EmptySD3LatentImage',
-      inputs: { width, height, batch_size: 1 },
+      class_type: 'ConditioningZeroOut',
+      inputs: { conditioning: imgPosRef },
     };
     graph['7'] = {
       class_type: 'KSampler',
       inputs: {
         model: modelRef,
-        positive: positiveRef,
-        negative: ['5', 0],
-        latent_image: ['6', 0],
+        positive: imgPosRef,
+        negative: ['6', 0],
+        latent_image: ['5', 1],
         seed,
         steps,
         cfg: Number(params.cfg ?? 1.0),
@@ -284,12 +307,37 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       class_type: 'SaveImage',
       inputs: { images: ['8', 0], filename_prefix: prefix },
     };
+  } else if (modality === 'image') {
+    // FLUX / Generic SD3 image branch
+    const mp = Number(params.megapixels ?? 4.0);
+    const { width, height } = parseAspectDimensions(params.aspect_ratio ?? '16:9', mp, false);
+    graph['4'] = { class_type: 'CLIPTextEncode', inputs: { text: promptText, clip: clipRef } };
+    graph['5'] = { class_type: 'CLIPTextEncode', inputs: { text: negativePrompt, clip: clipRef } };
+    graph['6'] = { class_type: 'EmptySD3LatentImage', inputs: { width, height, batch_size: 1 } };
+    graph['7'] = {
+      class_type: 'KSampler',
+      inputs: {
+        model: modelRef,
+        positive: ['4', 0],
+        negative: ['5', 0],
+        latent_image: ['6', 0],
+        seed,
+        steps,
+        cfg: Number(params.cfg ?? 1.0),
+        sampler_name: String(params.sampler ?? 'euler'),
+        scheduler: String(params.scheduler ?? 'simple'),
+        denoise: Number(params.denoise ?? 1.0),
+      },
+    };
+    graph['8'] = { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } };
+    graph['9'] = { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: prefix } };
   } else if (modality === 'audio') {
+    graph['4'] = { class_type: 'CLIPTextEncode', inputs: { text: promptText, clip: clipRef } };
     graph['6'] = {
       class_type: 'MiniMaxH3AudioSynthesize',
       inputs: {
         model: modelRef,
-        positive: positiveRef,
+        positive: ['4', 0],
         text: String(params.text ?? promptText),
         duration_seconds: Number(params.durationSeconds ?? 10),
         seed,
@@ -300,6 +348,21 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       inputs: { audio: ['6', 0], filename_prefix: prefix },
     };
   } else {
+    graph['4'] = { class_type: 'CLIPTextEncode', inputs: { text: promptText, clip: clipRef } };
+    graph['5'] = { class_type: 'CLIPTextEncode', inputs: { text: negativePrompt, clip: clipRef } };
+    let positiveRef: [string, number] = ['4', 0];
+    if (opts.sceneFilename || slots.length > 0) {
+      const rpNodeId = String(nextNodeId++);
+      graph[rpNodeId] = {
+        class_type: 'BExplainsRefPackToH3',
+        inputs: {
+          positive: positiveRef,
+          ...(opts.sceneFilename ? { scene_filename: opts.sceneFilename } : {}),
+          ...(slots.length > 0 ? { refpack_slots_json: JSON.stringify(slots) } : {}),
+        },
+      };
+      positiveRef = [rpNodeId, 0];
+    }
     // Video / OBVPM / Hybrid H3 Pipeline
     const durationSec = Number(params.durationSeconds ?? params.durationSec ?? 6);
     const frames = snapFramesToH3Grid(durationSec, 24);
