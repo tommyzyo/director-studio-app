@@ -176,7 +176,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
                     </div>
                     <div className="ds-row">
                       <span className="ds-badge ds-mono">{m.id}</span>
-                      {m.vramRequiredGb && <span className="ds-badge">{m.vramRequiredGb} GB VRAM</span>}
+                      {!!m.vramRequiredGb && <span className="ds-badge">{m.vramRequiredGb} GB VRAM</span>}
                       <span className="ds-badge" data-tone={m.defaultBackend === 'local_gpu' ? 'ok' : 'info'}>
                         {m.defaultBackend === 'local_gpu' ? t('本地可跑', 'LOCAL GPU') : t('Colab G4', 'COLAB LIVE')}
                       </span>
@@ -428,7 +428,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
                       {dep.status.toUpperCase()}
                     </span>
                     {dep.colabGpuTier && <span className="ds-badge" data-tone="lime">{dep.colabGpuTier}</span>}
-                    {dep.estimatedVramGb && <span className="ds-badge">{dep.estimatedVramGb} GB</span>}
+                    {!!dep.estimatedVramGb && <span className="ds-badge">{dep.estimatedVramGb} GB</span>}
                     {dep.computePolicy && <span className="ds-badge ds-mono">{dep.computePolicy}</span>}
                   </div>
                   {dep.note && <p style={{ margin: 0, fontSize: 12, color: 'var(--text-2)' }}>{dep.note}</p>}

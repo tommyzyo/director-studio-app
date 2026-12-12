@@ -1,0 +1,667 @@
+/**
+ * Pluggable Multi-Backend Registry & Execution Router for Director Studio.
+ *
+ * Decouples the plugin from any single server:
+ *  1. `colab-cloud`  — Built-in primary cloud backend (Google Colab GPU Racer + ComfyUI :8188)
+ *  2. `comfyui-node` — Generic standard ComfyUI backend (localhost:8188, LAN workstation, SSH tunnel)
+ *  3. `studio-api`   — Optional Director Studio server adapter (SSH Agent CLI or HTTPS Bearer)
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { colabEngine } from '../colab/colab-engine.js';
+import {
+  ensurePrivateDir,
+  maskSecret,
+  readJsonFile,
+  resolvePluginDataDir,
+  sanitizeSlugId,
+  withDomainLock,
+  writeJsonAtomic,
+} from '../state/file-lock.js';
+import {
+  extractArtifactsFromComfyHistory,
+  executeWorkflowOnComfyNode,
+  freeComfyNodeVram,
+  probeComfyNode,
+  type ComfyExecutionResult,
+  type ComfyNodeBackendConfig,
+  type ProbedGpuTelemetry,
+} from './comfyui-client.js';
+
+export type GlobalRoutingPolicy =
+  | 'colab_primary'
+  | 'colab_only'
+  | 'local_first'
+  | 'pinned_backend'
+  | 'dry_run';
+
+export interface ColabCloudBackendConfig {
+  id: 'colab-cloud';
+  name: string;
+  kind: 'colab-cloud';
+  enabled: boolean;
+  autoRaceOnDemand?: boolean;
+  preferredGpus?: string[];
+}
+
+export interface StudioApiBackendConfig {
+  id: string;
+  name: string;
+  kind: 'studio-api';
+  enabled: boolean;
+  transport: 'ssh' | 'http';
+  sshTarget?: string;
+  remoteNode?: string;
+  remoteAgentCli?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  caBundle?: string;
+  webBaseUrl?: string;
+}
+
+export type RegisteredBackendConfig =
+  | ColabCloudBackendConfig
+  | ComfyNodeBackendConfig
+  | StudioApiBackendConfig;
+
+export type SanitizedBackendView = Omit<StudioApiBackendConfig, 'apiKey'> &
+  Omit<ComfyNodeBackendConfig, 'apiKey'> & {
+    kind: RegisteredBackendConfig['kind'];
+    hasApiKey?: boolean;
+    apiKeyMasked?: string;
+  };
+
+export interface PersistedBackendsState {
+  schema: 'director-backends.v1';
+  routingPolicy: GlobalRoutingPolicy;
+  pinnedBackendId: string | null;
+  backends: RegisteredBackendConfig[];
+  updatedAt: string;
+}
+
+const DEFAULT_COLAB_BACKEND: ColabCloudBackendConfig = {
+  id: 'colab-cloud',
+  name: 'Google Colab Cloud GPU',
+  kind: 'colab-cloud',
+  enabled: true,
+  autoRaceOnDemand: false,
+  preferredGpus: ['G4 96G', 'H100 80G'],
+};
+
+export function sanitizeBackendView(b: RegisteredBackendConfig): Record<string, unknown> {
+  if (b.kind === 'colab-cloud') {
+    return { ...b };
+  }
+  if (b.kind === 'comfyui-node') {
+    const { apiKey, ...rest } = b;
+    return {
+      ...rest,
+      hasApiKey: Boolean(apiKey?.trim()),
+      ...(apiKey?.trim() ? { apiKeyMasked: maskSecret(apiKey) } : {}),
+    };
+  }
+  const { apiKey, ...rest } = b;
+  return {
+    ...rest,
+    hasApiKey: Boolean(apiKey?.trim()),
+    ...(apiKey?.trim() ? { apiKeyMasked: maskSecret(apiKey) } : {}),
+  };
+}
+
+export class BackendRegistry {
+  private get filePath(): string {
+    return path.join(resolvePluginDataDir(), 'backends.json');
+  }
+
+  isExplicitDemoMode(): boolean {
+    return process.env.DIRECTOR_STUDIO_MODE?.trim().toLowerCase() === 'demo';
+  }
+
+  /**
+   * True ONLY when legacy single-server env vars are injected AND no custom backends.json
+   * overrides routing (preserves 100% compatibility with existing SSH / HTTP adapter tests).
+   */
+  hasEnvStudioPassthrough(persistedExists: boolean, state: PersistedBackendsState): boolean {
+    if (this.isExplicitDemoMode()) return false;
+    const hasSsh = Boolean(process.env.DIRECTOR_SSH_TARGET?.trim());
+    const hasHttp = Boolean(process.env.STUDIO_BASE_URL?.trim() && process.env.STUDIO_API_KEY?.trim());
+    if (!hasSsh && !hasHttp) return false;
+    if (!persistedExists) return true;
+    return (
+      state.routingPolicy === 'pinned_backend' &&
+      (state.pinnedBackendId === 'env-studio-ssh' || state.pinnedBackendId === 'env-studio-http')
+    );
+  }
+
+  async getState(): Promise<PersistedBackendsState & { persistedExists: boolean }> {
+    const fallback: PersistedBackendsState = {
+      schema: 'director-backends.v1',
+      routingPolicy: 'colab_primary',
+      pinnedBackendId: null,
+      backends: [{ ...DEFAULT_COLAB_BACKEND }],
+      updatedAt: new Date().toISOString(),
+    };
+
+    let persistedExists = true;
+    try {
+      await fs.access(this.filePath);
+    } catch {
+      persistedExists = false;
+    }
+
+    const raw = await readJsonFile<Partial<PersistedBackendsState>>(this.filePath, fallback);
+    const list: RegisteredBackendConfig[] = Array.isArray(raw.backends) ? [...raw.backends] : [];
+    if (!list.some((b) => b.id === 'colab-cloud')) {
+      list.unshift({ ...DEFAULT_COLAB_BACKEND });
+    }
+
+    // Seed optional env-configured backends without persisting secrets back to disk
+    const envComfyUrl = process.env.COMFYUI_BASE_URL?.trim();
+    if (envComfyUrl && !list.some((b) => b.id === 'env-comfyui')) {
+      list.push({
+        id: 'env-comfyui',
+        name: 'Local ComfyUI (ENV)',
+        kind: 'comfyui-node',
+        enabled: true,
+        baseUrl: envComfyUrl.replace(/\/+$/, ''),
+        apiKey: process.env.COMFYUI_API_KEY?.trim() || undefined,
+      });
+    }
+
+    const envSsh = process.env.DIRECTOR_SSH_TARGET?.trim();
+    if (envSsh && !list.some((b) => b.id === 'env-studio-ssh')) {
+      list.push({
+        id: 'env-studio-ssh',
+        name: 'Studio Server (SSH Adapter)',
+        kind: 'studio-api',
+        enabled: true,
+        transport: 'ssh',
+        sshTarget: envSsh,
+        remoteNode: process.env.DIRECTOR_REMOTE_NODE?.trim() || undefined,
+        remoteAgentCli: process.env.DIRECTOR_REMOTE_AGENT_CLI?.trim() || undefined,
+        webBaseUrl: process.env.DIRECTOR_WEB_URL?.trim() || undefined,
+      });
+    }
+
+    const envHttpUrl = process.env.STUDIO_BASE_URL?.trim();
+    const envHttpKey = process.env.STUDIO_API_KEY?.trim();
+    if (envHttpUrl && envHttpKey && !list.some((b) => b.id === 'env-studio-http')) {
+      list.push({
+        id: 'env-studio-http',
+        name: 'Studio Server (HTTPS Adapter)',
+        kind: 'studio-api',
+        enabled: true,
+        transport: 'http',
+        baseUrl: envHttpUrl.replace(/\/+$/, ''),
+        apiKey: envHttpKey,
+        caBundle: process.env.STUDIO_CA_BUNDLE?.trim() || undefined,
+        webBaseUrl: (process.env.DIRECTOR_WEB_URL?.trim() || envHttpUrl).replace(/\/+$/, ''),
+      });
+    }
+
+    const routingPolicy: GlobalRoutingPolicy =
+      raw.routingPolicy === 'colab_only' ||
+      raw.routingPolicy === 'local_first' ||
+      raw.routingPolicy === 'pinned_backend' ||
+      raw.routingPolicy === 'dry_run'
+        ? raw.routingPolicy
+        : 'colab_primary';
+
+    return {
+      schema: 'director-backends.v1',
+      routingPolicy,
+      pinnedBackendId: typeof raw.pinnedBackendId === 'string' ? raw.pinnedBackendId : null,
+      backends: list,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : fallback.updatedAt,
+      persistedExists,
+    };
+  }
+
+  private async savePersistedUnlocked(state: PersistedBackendsState): Promise<void> {
+    // Strip transient env-* entries before persisting to disk
+    const cleanBackends = state.backends.filter((b) => !b.id.startsWith('env-'));
+    await writeJsonAtomic(
+      this.filePath,
+      {
+        ...state,
+        backends: cleanBackends,
+        updatedAt: new Date().toISOString(),
+      },
+      { mode: 0o600 },
+    );
+  }
+
+  async setRouting(input: {
+    routingPolicy?: GlobalRoutingPolicy;
+    pinnedBackendId?: string | null;
+  }): Promise<PersistedBackendsState> {
+    return withDomainLock('backends:registry', async () => {
+      const current = await this.getState();
+      const next: PersistedBackendsState = {
+        schema: 'director-backends.v1',
+        routingPolicy: input.routingPolicy ?? current.routingPolicy,
+        pinnedBackendId:
+          input.pinnedBackendId !== undefined ? input.pinnedBackendId : current.pinnedBackendId,
+        backends: current.backends,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.savePersistedUnlocked(next);
+      return this.getState();
+    });
+  }
+
+  async upsertBackend(
+    input:
+      | {
+          id?: string;
+          name: string;
+          kind: 'comfyui-node';
+          enabled?: boolean;
+          baseUrl: string;
+          apiKey?: string;
+          sshTunnelTarget?: string;
+          sshTunnelPort?: number;
+          tags?: string[];
+        }
+      | {
+          id?: string;
+          name: string;
+          kind: 'studio-api';
+          enabled?: boolean;
+          transport: 'ssh' | 'http';
+          sshTarget?: string;
+          remoteNode?: string;
+          remoteAgentCli?: string;
+          baseUrl?: string;
+          apiKey?: string;
+          caBundle?: string;
+          webBaseUrl?: string;
+        }
+      | {
+          id: 'colab-cloud';
+          name?: string;
+          kind: 'colab-cloud';
+          enabled?: boolean;
+          autoRaceOnDemand?: boolean;
+          preferredGpus?: string[];
+        },
+  ): Promise<PersistedBackendsState> {
+    return withDomainLock('backends:registry', async () => {
+      const current = await this.getState();
+      const backends = [...current.backends];
+
+      if (input.kind === 'colab-cloud') {
+        const idx = backends.findIndex((b) => b.id === 'colab-cloud');
+        const prev = (idx >= 0 ? backends[idx] : DEFAULT_COLAB_BACKEND) as ColabCloudBackendConfig;
+        const updated: ColabCloudBackendConfig = {
+          ...prev,
+          ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+          ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
+          ...(typeof input.autoRaceOnDemand === 'boolean' ? { autoRaceOnDemand: input.autoRaceOnDemand } : {}),
+          ...(Array.isArray(input.preferredGpus) ? { preferredGpus: input.preferredGpus } : {}),
+        };
+        if (idx >= 0) backends[idx] = updated;
+        else backends.unshift(updated);
+      } else if (input.kind === 'comfyui-node') {
+        const id = input.id?.trim() ? sanitizeSlugId(input.id, 'comfy') : sanitizeSlugId(input.name, 'comfy');
+        const idx = backends.findIndex((b) => b.id === id);
+        const prev = idx >= 0 && backends[idx].kind === 'comfyui-node' ? (backends[idx] as ComfyNodeBackendConfig) : undefined;
+        const updated: ComfyNodeBackendConfig = {
+          id,
+          name: input.name.trim() || 'Local ComfyUI',
+          kind: 'comfyui-node',
+          enabled: input.enabled ?? prev?.enabled ?? true,
+          baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
+          apiKey: input.apiKey !== undefined ? (input.apiKey.trim() || undefined) : prev?.apiKey,
+          ...(input.sshTunnelTarget?.trim()
+            ? {
+                sshTunnel: {
+                  target: input.sshTunnelTarget.trim(),
+                  remoteHost: '127.0.0.1',
+                  remotePort: input.sshTunnelPort || 8188,
+                },
+              }
+            : {}),
+          tags: input.tags ?? prev?.tags,
+        };
+        if (idx >= 0) backends[idx] = updated;
+        else backends.push(updated);
+      } else {
+        const id = input.id?.trim() ? sanitizeSlugId(input.id, 'studio') : sanitizeSlugId(input.name, 'studio');
+        const idx = backends.findIndex((b) => b.id === id);
+        const prev = idx >= 0 && backends[idx].kind === 'studio-api' ? (backends[idx] as StudioApiBackendConfig) : undefined;
+        const updated: StudioApiBackendConfig = {
+          id,
+          name: input.name.trim() || 'Studio Server',
+          kind: 'studio-api',
+          enabled: input.enabled ?? prev?.enabled ?? true,
+          transport: input.transport,
+          sshTarget: input.sshTarget?.trim() || prev?.sshTarget,
+          remoteNode: input.remoteNode?.trim() || prev?.remoteNode,
+          remoteAgentCli: input.remoteAgentCli?.trim() || prev?.remoteAgentCli,
+          baseUrl: input.baseUrl?.trim().replace(/\/+$/, '') || prev?.baseUrl,
+          apiKey: input.apiKey !== undefined ? (input.apiKey.trim() || undefined) : prev?.apiKey,
+          caBundle: input.caBundle?.trim() || prev?.caBundle,
+          webBaseUrl: input.webBaseUrl?.trim().replace(/\/+$/, '') || prev?.webBaseUrl,
+        };
+        if (idx >= 0) backends[idx] = updated;
+        else backends.push(updated);
+      }
+
+      const next: PersistedBackendsState = {
+        ...current,
+        backends,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.savePersistedUnlocked(next);
+      return this.getState();
+    });
+  }
+
+  async removeBackend(backendId: string): Promise<PersistedBackendsState> {
+    if (backendId === 'colab-cloud') {
+      throw new Error('内置 Colab Cloud 主后端不可删除（可在路由策略中切换）。');
+    }
+    return withDomainLock('backends:registry', async () => {
+      const current = await this.getState();
+      const next: PersistedBackendsState = {
+        ...current,
+        pinnedBackendId: current.pinnedBackendId === backendId ? null : current.pinnedBackendId,
+        backends: current.backends.filter((b) => b.id !== backendId),
+        updatedAt: new Date().toISOString(),
+      };
+      await this.savePersistedUnlocked(next);
+      return this.getState();
+    });
+  }
+
+  async toggleBackend(backendId: string, enabled: boolean): Promise<PersistedBackendsState> {
+    return withDomainLock('backends:registry', async () => {
+      const current = await this.getState();
+      const backends = current.backends.map((b) => (b.id === backendId ? { ...b, enabled } : b));
+      const next: PersistedBackendsState = {
+        ...current,
+        backends,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.savePersistedUnlocked(next);
+      return this.getState();
+    });
+  }
+
+  /**
+   * Probe all enabled local backends (`comfyui-node`) and aggregate local GPU telemetry.
+   */
+  async probeLocalBackends(): Promise<{
+    primaryLocalGpu: ProbedGpuTelemetry;
+    perBackend: Array<{ id: string; name: string; kind: string; enabled: boolean; telemetry?: ProbedGpuTelemetry }>;
+  }> {
+    const state = await this.getState();
+    const comfyNodes = state.backends.filter(
+      (b): b is ComfyNodeBackendConfig => b.kind === 'comfyui-node' && b.enabled,
+    );
+
+    const probed = await Promise.all(
+      comfyNodes.map(async (node) => ({
+        node,
+        telemetry: await probeComfyNode(node),
+      })),
+    );
+
+    const perBackend = state.backends
+      .filter((b) => b.kind !== 'colab-cloud')
+      .map((b) => {
+        const hit = probed.find((p) => p.node.id === b.id);
+        return {
+          id: b.id,
+          name: b.name,
+          kind: b.kind,
+          enabled: b.enabled,
+          ...(hit ? { telemetry: hit.telemetry } : {}),
+        };
+      });
+
+    const onlineHit = probed.find((p) => p.telemetry.online) ?? probed[0];
+    if (onlineHit) {
+      return {
+        primaryLocalGpu: onlineHit.telemetry,
+        perBackend,
+      };
+    }
+
+    return {
+      primaryLocalGpu: {
+        online: false,
+        name: perBackend.length > 0 ? perBackend[0].name : '未配置本地后端 (纯 Colab 云端模式)',
+        vramTotalGb: 0,
+        vramUsedGb: 0,
+        vramFreeGb: 0,
+        comfyStatus: perBackend.length > 0 ? 'offline' : 'standalone-colab',
+        queueRunning: 0,
+        queuePending: 0,
+        endpoint: '',
+      },
+      perBackend,
+    };
+  }
+
+  async resolveTargetBackend(options?: {
+    backendId?: string;
+    policy?: string;
+    vramRequiredGb?: number;
+  }): Promise<
+    | { mode: 'dry_run'; label: string }
+    | { mode: 'colab'; backend: ColabCloudBackendConfig }
+    | { mode: 'comfyui'; backend: ComfyNodeBackendConfig }
+    | { mode: 'studio_api'; backend: StudioApiBackendConfig }
+  > {
+    const state = await this.getState();
+
+    if (options?.policy === 'dry_run' || state.routingPolicy === 'dry_run') {
+      return { mode: 'dry_run', label: 'Dry-Run Validator' };
+    }
+
+    if (options?.backendId) {
+      const explicit = state.backends.find((b) => b.id === options.backendId);
+      if (!explicit) throw new Error(`指定的后端不存在: ${options.backendId}`);
+      if (explicit.kind === 'colab-cloud') return { mode: 'colab', backend: explicit };
+      if (explicit.kind === 'comfyui-node') return { mode: 'comfyui', backend: explicit };
+      return { mode: 'studio_api', backend: explicit };
+    }
+
+    const colabBackend =
+      (state.backends.find((b) => b.kind === 'colab-cloud') as ColabCloudBackendConfig | undefined) ||
+      DEFAULT_COLAB_BACKEND;
+    const localBackends = state.backends.filter(
+      (b): b is ComfyNodeBackendConfig | StudioApiBackendConfig =>
+        b.kind !== 'colab-cloud' && b.enabled,
+    );
+
+    // Explicit job-level policy override
+    if (options?.policy === 'colab_live' || options?.policy === 'colab_tier') {
+      return { mode: 'colab', backend: colabBackend };
+    }
+    if (options?.policy === 'local_gpu' || options?.policy === 'local_only') {
+      const local = localBackends[0];
+      if (local) {
+        return local.kind === 'comfyui-node'
+          ? { mode: 'comfyui', backend: local }
+          : { mode: 'studio_api', backend: local };
+      }
+      // Fall back to Colab Cloud if user has zero local backends configured!
+      return { mode: 'colab', backend: colabBackend };
+    }
+
+    // Global routing policy
+    if (state.routingPolicy === 'pinned_backend' && state.pinnedBackendId) {
+      const pinned = state.backends.find((b) => b.id === state.pinnedBackendId && b.enabled);
+      if (pinned) {
+        if (pinned.kind === 'colab-cloud') return { mode: 'colab', backend: pinned };
+        if (pinned.kind === 'comfyui-node') return { mode: 'comfyui', backend: pinned };
+        return { mode: 'studio_api', backend: pinned };
+      }
+    }
+
+    if (state.routingPolicy === 'local_first' && localBackends.length > 0) {
+      const reqVram = options?.vramRequiredGb ?? 22;
+      if (reqVram <= 24) {
+        const local = localBackends[0];
+        return local.kind === 'comfyui-node'
+          ? { mode: 'comfyui', backend: local }
+          : { mode: 'studio_api', backend: local };
+      }
+    }
+
+    // Default: `colab_primary` or `colab_only`
+    return { mode: 'colab', backend: colabBackend };
+  }
+
+  /**
+   * Execute a ComfyUI API workflow graph on Either `colab-cloud` or a `comfyui-node` local backend.
+   */
+  async executeComfyGraph(
+    target:
+      | { mode: 'colab'; backend: ColabCloudBackendConfig }
+      | { mode: 'comfyui'; backend: ComfyNodeBackendConfig },
+    workflowGraph: Record<string, Record<string, unknown>>,
+    options?: {
+      colabAccountId?: string;
+      keepWarm?: boolean;
+      timeoutMs?: number;
+      onProgress?: (pct: number, stage: string) => void;
+    },
+  ): Promise<ComfyExecutionResult> {
+    if (target.mode === 'comfyui') {
+      return executeWorkflowOnComfyNode(target.backend, workflowGraph, {
+        timeoutMs: options?.timeoutMs,
+        onProgress: options?.onProgress,
+      });
+    }
+
+    // Execute directly on Cloud Colab runtime (:8188)
+    let runtime = await colabEngine.pickActiveRuntime(options?.colabAccountId);
+    if (!runtime && target.backend.autoRaceOnDemand) {
+      options?.onProgress?.(5, '正在自动抢占 Colab GPU 实例...');
+      await colabEngine.startRace({
+        gpus: target.backend.preferredGpus ?? ['G4 96G', 'H100 80G'],
+        count: 1,
+        accountId: options?.colabAccountId,
+        autoMountComfy: true,
+        waitForWinMs: 45_000,
+      });
+      runtime = await colabEngine.pickActiveRuntime(options?.colabAccountId);
+    }
+
+    if (!runtime) {
+      throw new Error(
+        '当前没有运行中的 Colab GPU 实例。请先在「算力抢卡」页签或通过 studio_compute_mount_or_release(action="mount_gpu") 启动一张 G4/A100 实例。',
+      );
+    }
+
+    if (options?.keepWarm !== false && !runtime.keepAliveEnabled) {
+      await colabEngine.setKeepAlive(runtime.endpoint, true).catch(() => {});
+    }
+
+    options?.onProgress?.(10, `正在核验 Colab (${runtime.accelerator}) ComfyUI (:8188) 就绪状态...`);
+    const booted = await colabEngine.bootComfyUiOnRuntime(runtime.endpoint, { autoMountDrive: true });
+    if (booted.comfyStatus !== 'ready') {
+      throw new Error(booted.comfyError || `Colab 实例 (${runtime.endpoint}) 上的 ComfyUI (:8188) 未就绪。`);
+    }
+
+    const clientId = `ds-colab-${crypto.randomUUID()}`;
+    const submitRes = await colabEngine.callComfyHttpOnRuntime(
+      runtime.endpoint,
+      'POST',
+      '/prompt',
+      { prompt: workflowGraph, client_id: clientId },
+      45_000,
+    );
+    if (submitRes.status >= 400 || !submitRes.body || typeof submitRes.body !== 'object') {
+      throw new Error(`向 Colab ComfyUI 提交任务失败 (${submitRes.status}): ${JSON.stringify(submitRes.body).slice(0, 220)}`);
+    }
+
+    const promptId = String((submitRes.body as Record<string, unknown>).prompt_id || '');
+    if (!promptId) {
+      throw new Error('Colab ComfyUI /prompt 未返回 prompt_id');
+    }
+
+    options?.onProgress?.(25, `Colab ${runtime.accelerator} 正在推理 (${promptId})...`);
+    const timeoutMs = options?.timeoutMs ?? 60 * 60_000;
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+      const histRes = await colabEngine.callComfyHttpOnRuntime(
+        runtime.endpoint,
+        'GET',
+        `/history/${encodeURIComponent(promptId)}`,
+        undefined,
+        20_000,
+      );
+      if (histRes.status === 200 && histRes.body && typeof histRes.body === 'object') {
+        const entry = (histRes.body as Record<string, Record<string, unknown>>)[promptId];
+        if (entry) {
+          const statusObj = (entry.status as Record<string, unknown> | undefined) || {};
+          if (statusObj.status_str === 'error') {
+            return {
+              promptId,
+              backendId: 'colab-cloud',
+              backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+              status: 'failed',
+              artifacts: [],
+              error: `Colab ComfyUI 推理报错: ${JSON.stringify(statusObj.messages ?? 'error').slice(0, 220)}`,
+            };
+          }
+
+          const artifacts = extractArtifactsFromComfyHistory(entry, 'colab://comfy');
+          const outDir = await ensurePrivateDir(path.join(resolvePluginDataDir(), 'workspace', 'outputs'), 0o700);
+          for (const art of artifacts) {
+            try {
+              const remoteRel = art.subfolder
+                ? `content/ComfyUI/output/${art.subfolder}/${art.filename}`
+                : `content/ComfyUI/output/${art.filename}`;
+              const bytes = await colabEngine.downloadFileFromColab(runtime.endpoint, remoteRel);
+              const localFile = path.join(outDir, `${promptId.slice(0, 8)}_${path.basename(art.filename)}`);
+              await fs.writeFile(localFile, bytes);
+              art.localPath = localFile;
+            } catch {
+              // ignore download warning if output is already synced directly on Google Drive
+            }
+          }
+
+          options?.onProgress?.(100, 'Colab 云端渲染完成');
+          return {
+            promptId,
+            backendId: 'colab-cloud',
+            backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+            status: 'succeeded',
+            artifacts,
+            primaryOutputPath: artifacts[0]?.localPath,
+            primaryViewUrl: artifacts[0]?.localPath || artifacts[0]?.viewUrl,
+            rawOutputs: (entry.outputs as Record<string, unknown>) || {},
+          };
+        }
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+
+    throw new Error(`Colab ComfyUI 渲染等待超时 (promptId=${promptId})`);
+  }
+
+  async freeLocalBackendVram(backendId?: string): Promise<{ freed: string[] }> {
+    const state = await this.getState();
+    const targets = state.backends.filter(
+      (b): b is ComfyNodeBackendConfig =>
+        b.kind === 'comfyui-node' && b.enabled && (!backendId || b.id === backendId),
+    );
+    const freed: string[] = [];
+    for (const node of targets) {
+      await freeComfyNodeVram(node);
+      freed.push(node.name);
+    }
+    return { freed };
+  }
+}
+
+export const backendRegistry = new BackendRegistry();

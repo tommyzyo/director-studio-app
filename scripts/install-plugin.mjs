@@ -18,6 +18,8 @@ const DEFAULT_TARGET = path.join(
 );
 
 const ENV_FLAG_MAP = {
+  '--comfy-url': 'COMFYUI_BASE_URL',
+  '--comfy-api-key': 'COMFYUI_API_KEY',
   '--ssh-target': 'DIRECTOR_SSH_TARGET',
   '--remote-node': 'DIRECTOR_REMOTE_NODE',
   '--remote-agent-cli': 'DIRECTOR_REMOTE_AGENT_CLI',
@@ -27,7 +29,7 @@ const ENV_FLAG_MAP = {
   '--web-url': 'DIRECTOR_WEB_URL',
 };
 
-const SECRET_ENV_KEYS = new Set(['STUDIO_API_KEY']);
+const SECRET_ENV_KEYS = new Set(['STUDIO_API_KEY', 'COMFYUI_API_KEY']);
 
 function printHelp() {
   console.log(`Director Studio Antigravity Plugin Installer
@@ -39,7 +41,8 @@ Options:
   --target <dir>             Install directory (default: ~/.gemini/config/plugins/director-studio-app)
   --copy-deps                Copy production node_modules into the plugin directory (default: enabled)
   --no-copy-deps             Skip copying production node_modules
-  --keep-env                 Preserve existing env vars from installed mcp_config.json
+  --keep-env                 Preserve existing env vars from installed mcp_config.json (default: enabled)
+  --reset-env                Drop existing env vars (falls back to Demo mode unless overrides are given)
   --ssh-target <val>         Set DIRECTOR_SSH_TARGET in installed mcp_config.json
   --remote-node <val>        Set DIRECTOR_REMOTE_NODE in installed mcp_config.json
   --remote-agent-cli <val>   Set DIRECTOR_REMOTE_AGENT_CLI in installed mcp_config.json
@@ -61,7 +64,9 @@ function parseArgs(argv) {
   const options = {
     target: DEFAULT_TARGET,
     copyDeps: true,
-    keepEnv: false,
+    // Default to preserving the installed SSH/HTTPS env: a plain reinstall used to silently drop the
+    // live connection and fall back to Demo mode.
+    keepEnv: true,
     envOverrides: {},
   };
 
@@ -81,6 +86,10 @@ function parseArgs(argv) {
     }
     if (arg === '--keep-env') {
       options.keepEnv = true;
+      continue;
+    }
+    if (arg === '--reset-env') {
+      options.keepEnv = false;
       continue;
     }
 

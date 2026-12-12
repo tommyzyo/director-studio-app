@@ -33,6 +33,8 @@ describe('Director Studio MCP App Server (stdio + demo mode)', () => {
     delete cleanEnv.STUDIO_API_KEY;
     delete cleanEnv.STUDIO_CA_BUNDLE;
     delete cleanEnv.DIRECTOR_WEB_URL;
+    delete cleanEnv.COMFYUI_BASE_URL;
+    cleanEnv.DIRECTOR_STUDIO_MODE = 'demo';
     cleanEnv.DIRECTOR_STUDIO_APP_DATA_DIR = path.join(tempDir, 'data');
     cleanEnv.DIRECTOR_STUDIO_APP_UI_HTML = uiHtmlPath;
 
@@ -76,26 +78,50 @@ describe('Director Studio MCP App Server (stdio + demo mode)', () => {
     );
   });
 
-  it('registers exactly 1 model-visible tool and 9 app-only tools', async () => {
+  it('registers director_open_studio + studio_* model-visible tools and 10 strict app-only tools', async () => {
     const { tools } = await client.listTools();
 
     const modelVisible = tools.filter((t) => {
       const vis = t._meta?.ui?.visibility;
       return !Array.isArray(vis) || vis.includes('model');
     });
-    assert.equal(modelVisible.length, 1, 'must expose exactly 1 model-visible tool');
-    assert.equal(modelVisible[0].name, 'director_open_studio');
-    assert.equal(modelVisible[0]._meta?.ui?.resourceUri, 'ui://director-studio/app.html');
+    const openTool = modelVisible.find((t) => t.name === 'director_open_studio');
+    assert.ok(openTool, 'director_open_studio must be model-visible');
+    assert.equal(openTool._meta?.ui?.resourceUri, 'ui://director-studio/app.html');
 
-    const entrypoints = modelVisible[0]._meta?.['com.google.antigravity/ui']?.entrypoints;
+    const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints;
     assert.ok(Array.isArray(entrypoints), 'Antigravity UI entrypoints must be declared');
     assert.ok(entrypoints.some((e) => e.type === 'aux_pane' && e.title === 'Director Studio'));
     assert.ok(entrypoints.some((e) => e.type === 'global' && e.title === 'Director Studio'));
+
+    const studioAgentTools = modelVisible.filter((t) => t.name.startsWith('studio_'));
+    assert.ok(studioAgentTools.length >= 30, `expected >= 30 studio_* agent tools, got ${studioAgentTools.length}`);
+    for (const name of [
+      'studio_backends_manage',
+      'studio_account_balance',
+      'studio_compute_status',
+      'studio_compute_mount_or_release',
+      'studio_run_model',
+      'studio_refpacks',
+      'studio_obvpm_project',
+      'studio_obvpm_mutate',
+      'studio_obvpm_produce',
+      'studio_film_generate_clip',
+      'studio_film_upscale',
+    ]) {
+      assert.ok(modelVisible.some((t) => t.name === name), `missing model-visible tool ${name}`);
+    }
+    assert.equal(
+      modelVisible.some((t) => t.name.startsWith('app_studio_')),
+      false,
+      'app_studio_* tools must never leak into model-visible tools',
+    );
 
     const expectedAppTools = [
       'app_studio_overview',
       'app_studio_compute',
       'app_studio_compute_action',
+      'app_studio_backends',
       'app_studio_requests',
       'app_studio_assets',
       'app_studio_timeline',
@@ -740,11 +766,31 @@ setTimeout(() => {
       .map((l) => JSON.parse(l));
 
     assert.ok(lines.length >= 10, 'expected all overview + compute + assets SSH calls');
-    const allowedOps = new Set(['project.read', 'workflow.preview', 'workflow.save', 'workflow.simulate']);
+    // Mirrors /opt/director-studio/src/lib/personal-auth/policy.ts `operationAllowsMethod` and the
+    // route-specific operations the agent signature is verified against (workspace-target.ts).
+    const opAllowsMethod = {
+      'project.read': ['GET'],
+      'simulation.read': ['GET'],
+      'workflow.preview': ['POST'],
+      'workflow.save': ['POST', 'PUT', 'PATCH'],
+      'workflow.simulate': ['POST', 'DELETE'],
+    };
+    const routeOps = {
+      'GET /api/personal/workspace/tasks': 'simulation.read',
+      'GET /api/personal/workspace/assets': 'project.read',
+      'POST /api/personal/workspace/studio/compute/colab': 'workflow.save',
+    };
 
     for (const entry of lines) {
       assert.ok(entry.cur <= 3, `SSH concurrency exceeded max 3 (observed ${entry.cur})`);
-      assert.ok(allowedOps.has(entry.rOp), `Invalid 246 operation "${entry.rOp}" on ${entry.rPath}`);
+      assert.ok(
+        (opAllowsMethod[entry.rOp] ?? []).includes(entry.rMethod),
+        `Invalid 246 operation "${entry.rOp}" for ${entry.rMethod} ${entry.rPath}`,
+      );
+      const expectedOp = routeOps[`${entry.rMethod} ${entry.rPath}`];
+      if (expectedOp) {
+        assert.equal(entry.rOp, expectedOp, `${entry.rMethod} ${entry.rPath} must be signed as ${expectedOp}`);
+      }
       if (process.platform !== 'win32') {
         assert.ok(entry.args.includes('ControlMaster=auto'), 'ControlMaster=auto must be passed');
         assert.ok(entry.args.includes('ControlPersist=120'), 'ControlPersist=120 must be passed');

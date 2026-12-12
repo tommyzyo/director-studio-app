@@ -1,7 +1,7 @@
 {
   "name": "director-studio-app",
   "version": "1.0.0",
-  "description": "Native Antigravity MCP App & Standalone Web Cockpit for Director Studio — Hybrid 246/Colab GPU Racer, Requests, Assets & RefPacks, Timeline Review, and Serverless Workflows.",
+  "description": "Standalone Cloud-Colab-Primary & Pluggable ComfyUI Multi-Backend MCP App & Agent Tools Suite for Director Studio — Built-in Colab OAuth/Racer, OBVPM Timeline, RefPacks, and Workflows.",
   "license": "MIT",
   "private": true,
   "type": "module",

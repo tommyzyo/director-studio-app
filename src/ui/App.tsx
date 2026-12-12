@@ -11,7 +11,7 @@ import {
   type TransportState,
   type WorkflowsData,
 } from './lib/transport';
-import type { StudioConnectionInfo, TabId } from './types';
+import type { BackendsRegistryResponse, StudioConnectionInfo, TabId } from './types';
 import { TopNavBar } from './components/TopNavBar';
 import { ComputeView } from './components/ComputeView';
 import { RequestsView } from './components/RequestsView';
@@ -69,6 +69,19 @@ function StudioCockpit() {
 
   const appliedLaunchRef = useRef<string | undefined>(undefined);
   const appliedDefaultTabRef = useRef(false);
+  // Per-slice request sequence: a poll that started before a mutation must not overwrite newer state.
+  const loadSeqRef = useRef<Record<string, number>>({});
+  const inFlightRef = useRef(0);
+  const [timelineProjectId, setTimelineProjectId] = useState<string | undefined>(undefined);
+  const timelineProjectRef = useRef<string | undefined>(undefined);
+  timelineProjectRef.current = timelineProjectId;
+
+  const nextSeq = (slice: string) => {
+    const n = (loadSeqRef.current[slice] ?? 0) + 1;
+    loadSeqRef.current[slice] = n;
+    return n;
+  };
+  const isLatest = (slice: string, seq: number) => loadSeqRef.current[slice] === seq;
 
   const showToast = useCallback((message: string, tone: 'ok' | 'err' = 'ok') => {
     const id = Date.now();
@@ -101,63 +114,81 @@ function StudioCockpit() {
       ]);
       setOverview(ov);
       setSettings(st);
-      if (!appliedDefaultTabRef.current && !tState.launch.initialTab && st.defaultTab) {
+      // Read launch state at resolve time (not the render-time closure): the host's tool-input may
+      // have arrived while these calls were in flight.
+      const launchTab = transport.getState().launch.initialTab ?? appliedLaunchRef.current;
+      if (!appliedDefaultTabRef.current && !launchTab && st.defaultTab) {
         appliedDefaultTabRef.current = true;
         setActiveTab(st.defaultTab);
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : t('初始化状态失败', 'Failed to load overview'), 'err');
     }
-  }, [showToast, t, tState.launch.initialTab]);
+  }, [showToast, t]);
 
   const loadTab = useCallback(
     async (tab: TabId, force = false) => {
+      inFlightRef.current += 1;
       setRefreshing(true);
+      const seq = nextSeq(tab);
+      const ovSeq = nextSeq('overview');
       try {
-        const ovPromise = transport.callTool<OverviewData>('app_studio_overview').then(setOverview);
+        const ovPromise = transport
+          .callTool<OverviewData>('app_studio_overview')
+          .then((ov) => {
+            if (isLatest('overview', ovSeq)) setOverview(ov);
+          });
         if (tab === 'compute') {
           const [comp] = await Promise.all([
             transport.callTool<ComputeData>('app_studio_compute', { force }),
             ovPromise,
           ]);
-          setCompute(comp);
+          if (isLatest(tab, seq)) setCompute(comp);
         } else if (tab === 'requests') {
           const [reqs] = await Promise.all([
             transport.callTool<RequestsData>('app_studio_requests', { action: 'list' }),
             ovPromise,
           ]);
-          setRequests(reqs);
+          if (isLatest(tab, seq)) setRequests(reqs);
         } else if (tab === 'assets') {
           const [ass] = await Promise.all([
             transport.callTool<AssetsData>('app_studio_assets', { action: 'list' }),
             ovPromise,
           ]);
-          setAssets(ass);
+          if (isLatest(tab, seq)) setAssets(ass);
         } else if (tab === 'timeline') {
+          const projectId = timelineProjectRef.current;
           const [tl] = await Promise.all([
-            transport.callTool<TimelineData>('app_studio_timeline', { action: 'list' }),
+            transport.callTool<TimelineData>('app_studio_timeline', {
+              action: 'list',
+              ...(projectId ? { projectId } : {}),
+            }),
             ovPromise,
           ]);
-          setTimeline(tl);
+          if (isLatest(tab, seq)) setTimeline(tl);
         } else if (tab === 'workflows') {
           const [wf] = await Promise.all([
             transport.callTool<WorkflowsData>('app_studio_workflows', { action: 'list' }),
             ovPromise,
           ]);
-          setWorkflows(wf);
+          if (isLatest(tab, seq)) setWorkflows(wf);
         } else if (tab === 'settings') {
           const [st] = await Promise.all([
             transport.callTool<SettingsData>('app_studio_settings', { action: 'get' }),
             ovPromise,
           ]);
-          setSettings(st);
+          if (isLatest(tab, seq)) setSettings(st);
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : t('数据加载失败', 'Load failed'), 'err');
+        if (isLatest(tab, seq)) {
+          showToast(err instanceof Error ? err.message : t('数据加载失败', 'Load failed'), 'err');
+        }
       } finally {
-        setRefreshing(false);
+        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+        if (inFlightRef.current === 0) setRefreshing(false);
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [showToast, t],
   );
 
@@ -199,15 +230,19 @@ function StudioCockpit() {
     }
   };
 
-  const handleComputeAction = async (action: string, payload: Record<string, unknown> = {}) => {
+  const handleComputeAction = async (
+    action: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown> | void> => {
     const busyKey = payload.raceId ? `${action}:${String(payload.raceId)}` : action;
     setBusyAction(busyKey);
     try {
-      const res = await transport.callTool<{ compute?: ComputeData; message?: string }>(
+      const res = await transport.callTool<{ compute?: ComputeData; message?: string } & Record<string, unknown>>(
         'app_studio_compute_action',
         { action, ...payload },
       );
       if (res.compute) {
+        nextSeq('compute');
         setCompute(res.compute);
         if (res.compute.coldStart) {
           setWorkflows((prev) => (prev ? { ...prev, coldStart: res.compute!.coldStart } : prev));
@@ -218,6 +253,7 @@ function StudioCockpit() {
       const ov = await transport.callTool<OverviewData>('app_studio_overview');
       setOverview(ov);
       showToast(res.message || t(`已执行 ${action}`, `Executed ${action}`));
+      return res;
     } catch (err) {
       showToast(err instanceof Error ? err.message : t('操作失败', 'Action failed'), 'err');
     } finally {
@@ -225,9 +261,47 @@ function StudioCockpit() {
     }
   };
 
-  const handleCancelRequest = async (id: string) => {
+  const handleBackendAction = async (
+    action: string,
+    payload: Record<string, unknown> = {},
+  ): Promise<BackendsRegistryResponse | void> => {
+    setBusyAction(`backend:${action}`);
     try {
-      const res = await transport.callTool<RequestsData>('app_studio_requests', { action: 'cancel', id });
+      const res = await transport.callTool<BackendsRegistryResponse>('app_studio_backends', {
+        action,
+        ...payload,
+      });
+      if (res.backends || res.routingPolicy) {
+        setSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                routingPolicy: res.routingPolicy ?? prev.routingPolicy,
+                pinnedBackendId: res.pinnedBackendId !== undefined ? res.pinnedBackendId : prev.pinnedBackendId,
+                backends: res.backends ?? prev.backends,
+              }
+            : prev,
+        );
+      }
+      const ov = await transport.callTool<OverviewData>('app_studio_overview');
+      setOverview(ov);
+      showToast(res.message || t(`后端配置已更新 (${action})`, `Backend updated (${action})`), res.ok === false ? 'err' : 'ok');
+      return res;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t('后端操作失败', 'Backend action failed'), 'err');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCancelRequest = async (id: string, kind?: 'request' | 'task') => {
+    try {
+      const res = await transport.callTool<RequestsData>('app_studio_requests', {
+        action: 'cancel',
+        id,
+        ...(kind ? { kind } : {}),
+      });
+      nextSeq('requests');
       setRequests(res);
       showToast(t(`已取消 ${id}`, `Cancelled ${id}`));
     } catch (err) {
@@ -238,6 +312,7 @@ function StudioCockpit() {
   const handleAssetAction = async (action: string, payload: Record<string, unknown> = {}) => {
     try {
       const res = await transport.callTool<AssetsData>('app_studio_assets', { action, ...payload });
+      nextSeq('assets');
       setAssets(res);
       showToast(t(`资产操作 ${action} 完成`, `Asset action ${action} done`));
     } catch (err) {
@@ -246,10 +321,23 @@ function StudioCockpit() {
   };
 
   const handleTimelineAction = async (action: string, payload: Record<string, unknown> = {}) => {
+    const projectId =
+      typeof payload.projectId === 'string' && payload.projectId
+        ? payload.projectId
+        : timelineProjectRef.current ?? timeline?.activeProjectId;
+    if (action === 'list' && typeof payload.projectId === 'string') {
+      setTimelineProjectId(payload.projectId);
+      timelineProjectRef.current = payload.projectId;
+    }
     try {
-      const res = await transport.callTool<TimelineData>('app_studio_timeline', { action, ...payload });
+      const res = await transport.callTool<TimelineData>('app_studio_timeline', {
+        action,
+        ...payload,
+        ...(projectId ? { projectId } : {}),
+      });
+      nextSeq('timeline');
       setTimeline(res);
-      showToast(t(`时间线操作 ${action} 完成`, `Timeline ${action} completed`));
+      if (action !== 'list') showToast(t(`时间线操作 ${action} 完成`, `Timeline ${action} completed`));
     } catch (err) {
       showToast(err instanceof Error ? err.message : t('时间线操作失败', 'Timeline action failed'), 'err');
     }
@@ -258,6 +346,7 @@ function StudioCockpit() {
   const handleWorkflowAction = async (action: string, payload: Record<string, unknown> = {}) => {
     try {
       const res = await transport.callTool<WorkflowsData>('app_studio_workflows', { action, ...payload });
+      nextSeq('workflows');
       setWorkflows(res);
       if (res.coldStart) {
         setCompute((prev) => (prev ? { ...prev, coldStart: res.coldStart } : prev));
@@ -269,7 +358,9 @@ function StudioCockpit() {
   };
 
   const handleSendAgentMessage = async (text: string) => {
-    const res = await transport.sendAgentMessage(text);
+    const res = await transport
+      .sendAgentMessage(text)
+      .catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     if (res.ok) {
       showToast(t('已发送给当前 Agent', 'Sent to current Agent'));
     } else {
@@ -278,7 +369,9 @@ function StudioCockpit() {
   };
 
   const handleUpdateAgentContext = async (text: string) => {
-    const res = await transport.updateAgentContext(text);
+    const res = await transport
+      .updateAgentContext(text)
+      .catch((err: unknown) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     if (res.ok) {
       showToast(t('已附加到 Agent 上下文', 'Attached to Agent context'));
     } else {
@@ -311,6 +404,7 @@ function StudioCockpit() {
             busyAction={busyAction}
             onAction={handleComputeAction}
             onOpenUrl={(url) => void handleOpenExternalUrl(url)}
+            onNavigateSettings={() => setActiveTab('settings')}
           />
         )}
 
@@ -330,9 +424,19 @@ function StudioCockpit() {
             data={assets}
             capabilities={tState.capabilities}
             onAction={handleAssetAction}
-            onPreviewMedia={(urlOrPath) =>
-              transport.callTool('app_studio_media_preview', { urlOrPath })
-            }
+            onPreviewMedia={async (urlOrPath) => {
+              try {
+                const res = await transport.callTool<{ dataUrl?: string; error?: string }>('app_studio_media_preview', {
+                  urlOrPath,
+                });
+                if (res.error) showToast(res.error, 'err');
+                return res;
+              } catch (err) {
+                const message = err instanceof Error ? err.message : t('预览失败', 'Preview failed');
+                showToast(message, 'err');
+                return { error: message };
+              }
+            }}
             onAttachSelectedToAgent={async (summary) => {
               if (tState.capabilities.updateModelContext) {
                 await handleUpdateAgentContext(summary);
@@ -363,13 +467,20 @@ function StudioCockpit() {
             settings={settings}
             standaloneConfig={tState.standaloneConfig}
             onSaveSettings={async (next) => {
-              const saved = await transport.callTool<SettingsData>('app_studio_settings', {
-                action: 'save',
-                ...next,
-              });
-              setSettings(saved);
-              showToast(t('设置已保存', 'Settings saved'));
+              try {
+                const saved = await transport.callTool<SettingsData>('app_studio_settings', {
+                  action: 'save',
+                  ...next,
+                });
+                nextSeq('settings');
+                setSettings(saved);
+                showToast(t('设置已保存', 'Settings saved'));
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : t('设置保存失败', 'Failed to save settings'), 'err');
+              }
             }}
+            onBackendAction={handleBackendAction}
+            onComputeAction={handleComputeAction}
             onSaveStandaloneConfig={(next) => {
               transport.setStandaloneConfig(next);
               showToast(t('连接配置已更新', 'Connection updated'));

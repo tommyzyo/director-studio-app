@@ -2,14 +2,14 @@
   "name": "director-studio-app",
   "displayName": "Director Studio",
   "version": "1.0.0",
-  "description": "Native Antigravity MCP App cockpit for Director Studio: hybrid Local/Colab GPU racing, live request queue, assets & RefPacks, timeline review, and serverless workflows.",
+  "description": "Standalone Cloud-Colab-primary AI film & image production MCP App and studio_* toolset: built-in Google Colab OAuth & sub-second GPU racer, ComfyUI (:8188) cold-start capsules, pluggable local ComfyUI/Studio backends, OBVPM timeline, and RefPacks.",
   "logo": "assets/logo.svg",
   "author": "tommyzyo",
   "homepage": "https://tommyzyo.github.io/director-studio-app/",
   "repository": "https://github.com/tommyzyo/director-studio-app",
   "suggestedPrompts": [
-    "Open Director Studio panel",
-    "Check GPU cluster status and start a G4 race",
-    "Inspect recent render requests and timeline shots"
+    "Open Director Studio panel to add or race Google Colab G4 GPUs",
+    "Check Colab CCU balances and pluggable local ComfyUI backends",
+    "Inspect recent OBVPM timeline shots and render requests"
   ]
 }

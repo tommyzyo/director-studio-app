@@ -1,8 +1,15 @@
 export type TabId = 'compute' | 'requests' | 'assets' | 'timeline' | 'workflows' | 'settings';
 
-export type ConnectionMode = 'ssh' | 'http' | 'demo';
+export type ConnectionMode = 'colab' | 'comfyui' | 'ssh' | 'http' | 'demo';
 
 export type ExecutionPolicy = 'local_gpu' | 'colab_live' | 'dry_run';
+
+export type GlobalRoutingPolicy =
+  | 'colab_primary'
+  | 'colab_only'
+  | 'local_first'
+  | 'pinned_backend'
+  | 'dry_run';
 
 export interface HostCapabilities {
   serverTools: boolean;
@@ -18,6 +25,8 @@ export interface StudioConnectionInfo {
   endpoint?: string;
   webBaseUrl?: string;
   authenticated?: boolean;
+  routingPolicy?: GlobalRoutingPolicy | string;
+  activeBackendId?: string;
 }
 
 export interface OverviewData {
@@ -50,13 +59,47 @@ export interface LocalGpuInfo {
   loadedModels?: string[];
 }
 
+export interface BackendViewItem {
+  id: string;
+  name: string;
+  kind: 'colab-cloud' | 'comfyui-node' | 'studio-api';
+  enabled: boolean;
+  baseUrl?: string;
+  transport?: 'ssh' | 'http';
+  sshTarget?: string;
+  sshTunnel?: { target: string; remoteHost?: string; remotePort?: number };
+  hasApiKey?: boolean;
+  apiKeyMasked?: string;
+  autoRaceOnDemand?: boolean;
+  webBaseUrl?: string;
+}
+
+export interface LocalBackendProbeItem {
+  id: string;
+  name: string;
+  kind: string;
+  enabled: boolean;
+  telemetry?: {
+    online: boolean;
+    name: string;
+    vramTotalGb: number;
+    vramUsedGb: number;
+    vramFreeGb: number;
+    comfyStatus: string;
+    endpoint: string;
+    error?: string;
+  };
+}
+
 export interface ColabAccount {
+  id?: string;
   name: string;
   label?: string;
   tier?: string;
   activeCount?: number;
   maxSlots?: number;
   ccuRemaining?: number;
+  frozen?: boolean;
   status?: string;
 }
 
@@ -71,6 +114,12 @@ export interface ColabRuntime {
   diskTotalGb: number;
   diskUsedGb: number;
   status: 'running' | 'idle' | 'snoozed' | 'stopped';
+  driveStatus?: 'unmounted' | 'mounting' | 'mounted' | 'auth_required' | 'failed' | string;
+  driveAuthUrl?: string;
+  driveError?: string;
+  comfyStatus?: 'offline' | 'booting' | 'ready' | 'failed' | string;
+  comfyVersion?: string;
+  comfyError?: string;
   comfyUrl?: string;
   uptimeSec?: number;
   keepAliveEnabled?: boolean;
@@ -126,10 +175,25 @@ export interface ColdStartState {
   capsules: ColdStartCapsule[];
 }
 
+export interface ColabEngineUiConfig {
+  routingPolicy?: string;
+  activeAccountId?: string | null;
+  proxyEnabled?: boolean;
+  defaultKeepAlive?: boolean;
+  driveRootPath?: string;
+  capsuleArchiveName?: string;
+  comfyPort?: number;
+}
+
 export interface ComputeData {
   connection: StudioConnectionInfo;
+  routingPolicy?: GlobalRoutingPolicy;
+  pinnedBackendId?: string | null;
+  backends?: BackendViewItem[];
+  localBackends?: LocalBackendProbeItem[];
   localGpu: LocalGpuInfo;
   colab: {
+    config?: ColabEngineUiConfig;
     accounts: ColabAccount[];
     runtimes: ColabRuntime[];
     races: ColabRace[];
@@ -146,6 +210,7 @@ export interface StudioRequestItem {
   prompt?: string;
   progress?: number;
   durationMs?: number;
+  backendLabel?: string;
   createdAt: string;
   updatedAt?: string;
   outputUrl?: string;
@@ -349,6 +414,19 @@ export interface SettingsData {
   autoRefreshSec: number;
   defaultTab: TabId;
   connectionMode: ConnectionMode;
+  routingPolicy?: GlobalRoutingPolicy;
+  pinnedBackendId?: string | null;
+  backends?: BackendViewItem[];
+}
+
+export interface BackendsRegistryResponse {
+  ok?: boolean;
+  message?: string;
+  routingPolicy?: GlobalRoutingPolicy;
+  pinnedBackendId?: string | null;
+  backends?: BackendViewItem[];
+  localBackends?: LocalBackendProbeItem[];
+  connection?: StudioConnectionInfo;
 }
 
 export interface MediaPreviewResult {

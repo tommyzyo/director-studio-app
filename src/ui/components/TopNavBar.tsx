@@ -47,11 +47,16 @@ export function TopNavBar({
   ];
 
   const connText =
-    connection.mode === 'ssh'
-      ? '246 SSH Live'
-      : connection.mode === 'http'
-        ? 'HTTPS Live'
-        : 'Demo Sandbox';
+    connection.label ||
+    (connection.mode === 'colab'
+      ? 'Colab Cloud'
+      : connection.mode === 'comfyui'
+        ? 'ComfyUI Node'
+        : connection.mode === 'ssh'
+          ? 'Studio SSH'
+          : connection.mode === 'http'
+            ? 'Studio HTTPS'
+            : 'Demo Sandbox');
 
   return (
     <header className="ds-header">

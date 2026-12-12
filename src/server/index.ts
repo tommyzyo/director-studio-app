@@ -1,10 +1,12 @@
 /**
- * Entrypoint for the Director Studio MCP App stdio server.
+ * Entrypoint for the Director Studio MCP App & Agent Tools stdio server.
  */
 
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { registerAgentStudioTools } from './agent-tools.js';
 import { APP_VERSION, registerStudioTools } from './tools.js';
 
 export function createStudioServer(): McpServer {
@@ -14,6 +16,9 @@ export function createStudioServer(): McpServer {
   });
 
   registerStudioTools(server);
+  if (process.env.DIRECTOR_MCP_UI_ONLY !== '1') {
+    registerAgentStudioTools(server);
+  }
   return server;
 }
 
@@ -23,8 +28,17 @@ export async function startStdioServer(): Promise<void> {
   await server.connect(transport);
 }
 
+function safeRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
 const isMainModule =
-  typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
+  typeof process.argv[1] === 'string' &&
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   startStdioServer().catch((err) => {

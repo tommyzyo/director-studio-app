@@ -1,15 +1,20 @@
 ---
 name: director-studio-app
-description: Open and drive the native Director Studio MCP App cockpit in Antigravity (side pane or full-page view) for hybrid Local/Colab GPU racing, live render queue inspection, assets & RefPacks management, timeline review, and serverless workflows.
+description: Open the native Director Studio MCP App cockpit (`director_open_studio`) and drive the standalone `studio_*` production tools across Built-in Cloud Colab GPUs (primary) and pluggable local ComfyUI (:8188) or Studio backends.
 ---
 
-# Director Studio MCP App
+# Director Studio Standalone MCP App & Multi-Backend Engine
 
-Use the native **Director Studio** MCP App (`director_open_studio`) whenever visual inspection, interactive GPU racing, media/RefPack browsing, timeline shot review, or side-by-side cockpit controls help the user.
+**Director Studio (`director-studio-app`)** is a standalone, self-contained AI film and visual production plugin decoupled from any external website system. It includes:
+1. **Built-in Google Colab Account Pool, Sub-second GPU Racer & Direct ComfyUI (:8188) Cold-Start Driver** (Primary default backend: `colab-cloud`).
+2. **Pluggable Local Backends Registry (`studio_backends_manage` / Settings tab)**:
+   - **`comfyui-node`**: Connect directly to any local or LAN ComfyUI server (`http://127.0.0.1:8188`, LAN GPU host, or SSH tunnel) with zero website wrapper required.
+   - **`studio-api`**: Optional compatibility adapter for self-hosted Director Studio servers (SSH Agent CLI or HTTPS Bearer).
+3. **Standalone Local Workspace (`${PLUGIN_DATA}/workspace/`)**: Persists OBVPM projects/timelines, RefPacks, assets, deployments, and request queues locally.
 
-## Opening and Focusing the Cockpit
+## 1. Opening the Interactive Cockpit (`director_open_studio`)
 
-Call the single model-visible UI tool:
+Call `director_open_studio` whenever the user wants visual controls, Google Colab OAuth sign-in, interactive GPU racing, backend registry management, media previews, or timeline supervision:
 
 ```json
 {
@@ -18,24 +23,23 @@ Call the single model-visible UI tool:
 }
 ```
 
-- Both `tab` and `focusId` are optional; calling `director_open_studio({})` opens the default cockpit view.
-- Calling `director_open_studio` again updates the open side pane (`aux_pane`) or global sidebar view (`global`) in place rather than spawning duplicate views.
+| `tab` | Purpose |
+| --- | --- |
+| `compute` | Built-in Google Colab OAuth account pool, concurrent GPU racer (`G4`, `H100`, `A100`, `L4`, `T4`), Drive mount & ComfyUI `:8188` cold-start boot, and pluggable local backend telemetry |
+| `requests` | Render requests queue, backend provenance, status/product filters, cancellation, and agent context handoff |
+| `assets` | Local & cloud media assets, Character/Scene RefPacks (`.safetensors` / `.references.safetensors`), LoRA scanner, and CSP-safe media previews |
+| `timeline` | OBVPM / Film / Vlog storyboard shots, Co-Director Supervision notes, clip generation, 2K upscale, and 10-bit BT.709 final render |
+| `workflows` | MiniMax-H3 / OBVPM / FLUX / RelayVSR Model Hub, workflow templates, serverless deployments, and cold-start capsules |
+| `settings` | Global compute routing policy (`colab_primary`, `colab_only`, `local_first`, `pinned_backend`, `dry_run`), pluggable backend registry CRUD, and Colab Drive capsule paths |
 
-### Available `tab` Values
+## 2. Programmatic `studio_*` Agent Tools
 
-| `tab` | Purpose | When to open it |
-| --- | --- | --- |
-| `compute` | Local GPU VRAM telemetry & `/free`, hybrid Colab-GPU concurrent racer (`G4`, `H100`, `A100`, `L4`, `T4`), active runtimes, keepalive/token refresh/snooze | User asks about GPU cluster status, VRAM pressure, or starting/monitoring a Colab GPU race |
-| `requests` | Unified render requests and workspace tasks, status/product filters, expandable JSON payloads, job cancellation, and agent context handoff | User asks to inspect recent render jobs, diagnose failed requests, or track active tasks |
-| `assets` | Workspace media library, Character RefPacks, LoRA `.safetensors` scanner, inline media previews, and multi-select agent context attachment | User wants to browse generated shots, inspect RefPacks/LoRAs, or pick reference assets for the conversation |
-| `timeline` | OBVPM / Film / Vlog storyboard shots, Co-Director Supervision notes, clip generation, 2K upscale, and render triggers | User is reviewing storyboard continuity, leaving supervision notes, or triggering shot/timeline renders |
-| `workflows` | Model Plaza, workflow templates (`local_gpu`, `colab_live`, `dry_run`), serverless deployments, and capsules | User wants to test a model interactively, run a template workflow, or inspect serverless deployments |
-| `settings` | Connection mode (`SSH`, `HTTPS Bearer`, or `Demo Sandbox`), web workbench links, and auto-refresh interval | User wants to verify connectivity, switch endpoints, or open the full web workbench |
+All `studio_*` tools run directly on this unified TypeScript MCP Server:
+- **Backends & Colab Compute**: `studio_backends_manage`, `studio_account_balance`, `studio_compute_status`, `studio_compute_configure`, `studio_compute_mount_or_release`
+- **Models, Workflows & Capsules**: `studio_list_models`, `studio_get_model`, `studio_run_model`, `studio_list_workflows`, `studio_get_workflow`, `studio_save_workflow_version`, `studio_list_deployments`, `studio_create_workflow_deployment`, `studio_delete_deployment`, `studio_submit_deployment_inference`, `studio_capsules`
+- **Requests & Assets**: `studio_requests_list`, `studio_get_request_status`, `studio_get_request_result_or_cancel`, `studio_assets_manage`, `studio_list_lora_assets`, `studio_scan_or_update_lora_asset`, `studio_refpacks`
+- **OBVPM × Multi-Shot Film & Vlog**: `studio_obvpm_project`, `studio_obvpm_mutate`, `studio_obvpm_produce`, `studio_film_state`, `studio_film_ref_sheet`, `studio_film_generate_clip`, `studio_film_edit_timeline`, `studio_film_upscale`, `studio_film_supervision`, `studio_film_render`, `studio_vlog_pipeline`
 
-## Pairing with Backend `studio_*` / `director_*` Tools
+## 3. Security & Visibility Boundary
 
-`director-studio-app` complements existing programmatic tools (`studio_*`, `director_*`, or Colab/film skills) without replacing or duplicating them:
-
-- **Use `director_open_studio`** to give the user an interactive visual cockpit in `aux_pane` or `global` view, inspect live GPU/queue telemetry, preview media under strict CSP, or let the user attach selected assets / revision instructions directly back into the conversation.
-- **Use programmatic `studio_*` / `director_*` tools** for automated multi-step pipelines, scripted edits, or headless batch operations where the agent executes commands directly.
-- **Do not invoke `app_studio_*` tools from the model.** Those tools carry `visibility: ["app"]` and are reserved exclusively for the MCP App iframe's `app.callServerTool()` bridge.
+- **Never invoke `app_studio_*` tools from the model.** They carry `visibility: ["app"]` and are reserved exclusively for the sandboxed UI iframe (including Google OAuth login, token import, account removal, and backend API key editing).

@@ -1,6 +1,8 @@
 /**
- * Dual-transport bridge client (SSH agent CLI, HTTPS Bearer API, or Demo mode),
- * media preview proxy (<= 1.5 MiB data URLs under strict CSP), and persisted UI settings.
+ * Multi-transport bridge client:
+ *  - Optional Director Studio Server Adapter (SSH Agent CLI or HTTPS Bearer API)
+ *  - Local workspace & ComfyUI HTTP media preview proxy (<= 1.5 MiB data URLs under strict CSP)
+ *  - Persisted UI cockpit settings
  */
 
 import { spawn } from 'node:child_process';
@@ -8,11 +10,16 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
+import type { StudioApiBackendConfig } from './backends/backend-registry.js';
+import { backendRegistry } from './backends/backend-registry.js';
+import { inferMimeFromFilename } from './backends/comfyui-client.js';
+import { colabEngine } from './colab/colab-engine.js';
 import { handleDemoRequest, renderDemoPreviewSvg, type DemoHttpMethod } from './demo-data.js';
 
-export type TransportMode = 'ssh' | 'http' | 'demo';
+export type TransportMode = 'colab' | 'comfyui' | 'ssh' | 'http' | 'demo';
 export type StudioTab = 'compute' | 'requests' | 'assets' | 'timeline' | 'workflows' | 'settings';
 export type HttpMethod = DemoHttpMethod;
 
@@ -22,6 +29,8 @@ export interface StudioConnectionInfo {
   endpoint?: string;
   webBaseUrl?: string;
   authenticated?: boolean;
+  routingPolicy?: string;
+  activeBackendId?: string;
 }
 
 export interface StudioSettings {
@@ -56,11 +65,11 @@ const SettingsSchema = z.object({
   defaultTab: z.enum(['compute', 'requests', 'assets', 'timeline', 'workflows', 'settings']).default('compute'),
 });
 
-let cachedCaAgent: { path: string; agent: Agent } | null = null;
+const caAgentCache = new Map<string, Agent>();
 
-function getDataDir(): string {
+export function getDataDir(): string {
   const envDir = process.env.DIRECTOR_STUDIO_APP_DATA_DIR?.trim();
-  if (envDir) return envDir;
+  if (envDir) return path.resolve(envDir);
   return path.join(os.homedir(), '.director-studio-app');
 }
 
@@ -77,9 +86,35 @@ function getDefaultWebBaseUrl(): string {
 }
 
 export function getTransportMode(): TransportMode {
+  if (process.env.DIRECTOR_STUDIO_MODE?.trim().toLowerCase() === 'demo') return 'demo';
   if (process.env.DIRECTOR_SSH_TARGET?.trim()) return 'ssh';
   if (process.env.STUDIO_BASE_URL?.trim() && process.env.STUDIO_API_KEY?.trim()) return 'http';
-  return 'demo';
+  if (process.env.COMFYUI_BASE_URL?.trim()) return 'comfyui';
+  return 'colab';
+}
+
+/**
+ * Determine whether the server should proxy whole-workspace reads directly to an active
+ * `studio-api` adapter (e.g. legacy env passthrough or pinned `studio-api` backend),
+ * versus serving from Director Studio's standalone Colab-first local workspace.
+ */
+export async function resolveActiveStudioApiAdapter(): Promise<StudioApiBackendConfig | null> {
+  if (backendRegistry.isExplicitDemoMode()) return null;
+  const reg = await backendRegistry.getState();
+  if (backendRegistry.hasEnvStudioPassthrough(reg.persistedExists, reg)) {
+    const envBackend = reg.backends.find(
+      (b): b is StudioApiBackendConfig => b.kind === 'studio-api' && b.enabled,
+    );
+    return envBackend ?? null;
+  }
+  if (reg.routingPolicy === 'pinned_backend' && reg.pinnedBackendId) {
+    const pinned = reg.backends.find(
+      (b): b is StudioApiBackendConfig =>
+        b.id === reg.pinnedBackendId && b.kind === 'studio-api' && b.enabled,
+    );
+    return pinned ?? null;
+  }
+  return null;
 }
 
 export async function loadSettings(): Promise<StudioSettings> {
@@ -118,52 +153,94 @@ export async function saveSettings(partial: Partial<StudioSettings>): Promise<St
 }
 
 export async function getConnectionInfo(): Promise<StudioConnectionInfo> {
-  const mode = getTransportMode();
   const settings = await loadSettings();
-  const webBaseUrl = settings.webBaseUrl || getDefaultWebBaseUrl() || undefined;
+  const defaultWeb = settings.webBaseUrl || getDefaultWebBaseUrl() || undefined;
 
-  if (mode === 'ssh') {
-    const target = process.env.DIRECTOR_SSH_TARGET?.trim() ?? '';
+  if (backendRegistry.isExplicitDemoMode()) {
     return {
-      mode: 'ssh',
-      label: 'SSH Live',
-      endpoint: target.includes('@') ? target.split('@').pop() : target,
-      webBaseUrl,
-      authenticated: true,
+      mode: 'demo',
+      label: 'Demo Sandbox',
+      webBaseUrl: defaultWeb,
+      authenticated: false,
+      routingPolicy: 'dry_run',
     };
   }
 
-  if (mode === 'http') {
-    const baseUrl = process.env.STUDIO_BASE_URL?.trim().replace(/\/+$/, '');
+  const studioAdapter = await resolveActiveStudioApiAdapter();
+  if (studioAdapter) {
+    if (studioAdapter.transport === 'ssh') {
+      const target = studioAdapter.sshTarget ?? '';
+      return {
+        mode: 'ssh',
+        label: 'Studio SSH Adapter',
+        endpoint: target.includes('@') ? target.split('@').pop() : target,
+        webBaseUrl: defaultWeb ?? studioAdapter.webBaseUrl,
+        authenticated: true,
+        activeBackendId: studioAdapter.id,
+      };
+    }
     return {
       mode: 'http',
-      label: 'HTTPS Live',
-      endpoint: baseUrl,
-      webBaseUrl: webBaseUrl ?? baseUrl,
+      label: 'Studio HTTPS Adapter',
+      endpoint: studioAdapter.baseUrl,
+      webBaseUrl: defaultWeb ?? studioAdapter.webBaseUrl ?? studioAdapter.baseUrl,
       authenticated: true,
+      activeBackendId: studioAdapter.id,
     };
   }
 
+  const reg = await backendRegistry.getState();
+  if (reg.routingPolicy === 'pinned_backend' && reg.pinnedBackendId) {
+    const pinned = reg.backends.find((b) => b.id === reg.pinnedBackendId && b.enabled);
+    if (pinned && pinned.kind === 'comfyui-node') {
+      return {
+        mode: 'comfyui',
+        label: `ComfyUI · ${pinned.name}`,
+        endpoint: pinned.baseUrl,
+        webBaseUrl: defaultWeb,
+        authenticated: true,
+        routingPolicy: reg.routingPolicy,
+        activeBackendId: pinned.id,
+      };
+    }
+  }
+
+  const [accounts, sessions] = await Promise.all([
+    colabEngine.listAccounts(),
+    colabEngine.listSessions(),
+  ]);
+  const liveCount = sessions.filter((s) => s.status === 'running').length;
+
   return {
-    mode: 'demo',
-    label: 'Demo Sandbox',
-    webBaseUrl,
-    authenticated: false,
+    mode: 'colab',
+    label:
+      liveCount > 0
+        ? `Colab Cloud (${liveCount} GPU)`
+        : accounts.length > 0
+          ? `Colab Cloud (${accounts.length} Acct)`
+          : 'Colab Cloud Standalone',
+    endpoint: 'colab.research.google.com',
+    webBaseUrl: defaultWeb,
+    authenticated: accounts.length > 0,
+    routingPolicy: reg.routingPolicy,
+    activeBackendId: 'colab-cloud',
   };
 }
 
-function getHttpDispatcher(): Agent | undefined {
-  const caPath = process.env.STUDIO_CA_BUNDLE?.trim();
+function getHttpDispatcher(caBundlePath?: string): Agent | undefined {
+  const caPath = caBundlePath?.trim() || process.env.STUDIO_CA_BUNDLE?.trim();
   if (!caPath) return undefined;
-  if (cachedCaAgent && cachedCaAgent.path === caPath) return cachedCaAgent.agent;
+  const cached = caAgentCache.get(caPath);
+  if (cached) return cached;
   const ca = fsSync.readFileSync(caPath, 'utf-8');
   const agent = new Agent({ connect: { ca } });
-  cachedCaAgent = { path: caPath, agent };
+  caAgentCache.set(caPath, agent);
   return agent;
 }
 
 function quoteRemoteArg(arg: string): string {
-  if (/^[A-Za-z0-9_./:=?&,+-]+$/.test(arg)) return arg;
+  // `&` (command separator) and `?` (glob) must NOT be in the bare-safe set.
+  if (/^[A-Za-z0-9_./:=,+%-]+$/.test(arg)) return arg;
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -225,18 +302,20 @@ function delay(ms: number): Promise<void> {
 }
 
 async function callViaSshOnce(
+  sshCfg: { target: string; remoteNode?: string; remoteAgentCli?: string },
   method: HttpMethod,
   pathname: string,
   operation: string,
   body?: unknown,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<BridgeResponse> {
-  const target = process.env.DIRECTOR_SSH_TARGET?.trim();
+  const target = sshCfg.target.trim();
   if (!target) {
-    throw new Error('DIRECTOR_SSH_TARGET is not configured');
+    throw new Error('SSH target is not configured');
   }
-  const remoteNode = process.env.DIRECTOR_REMOTE_NODE?.trim() || DEFAULT_REMOTE_NODE;
-  const remoteAgentCli = process.env.DIRECTOR_REMOTE_AGENT_CLI?.trim() || DEFAULT_REMOTE_AGENT_CLI;
+  const remoteNode = sshCfg.remoteNode?.trim() || process.env.DIRECTOR_REMOTE_NODE?.trim() || DEFAULT_REMOTE_NODE;
+  const remoteAgentCli =
+    sshCfg.remoteAgentCli?.trim() || process.env.DIRECTOR_REMOTE_AGENT_CLI?.trim() || DEFAULT_REMOTE_AGENT_CLI;
   const hasBody = body !== undefined && method !== 'GET';
 
   const remoteCmdArgs = [
@@ -305,6 +384,7 @@ async function callViaSshOnce(
           }
         });
 
+        child.stdin.on('error', () => {});
         if (hasBody) {
           child.stdin.write(JSON.stringify(body));
         }
@@ -314,6 +394,7 @@ async function callViaSshOnce(
 }
 
 async function callViaSsh(
+  sshCfg: { target: string; remoteNode?: string; remoteAgentCli?: string },
   method: HttpMethod,
   pathname: string,
   operation: string,
@@ -321,14 +402,14 @@ async function callViaSsh(
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<BridgeResponse> {
   try {
-    return await callViaSshOnce(method, pathname, operation, body, timeoutMs);
+    return await callViaSshOnce(sshCfg, method, pathname, operation, body, timeoutMs);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (!SSH_TRANSIENT_RESET_RE.test(msg)) {
       throw err;
     }
     await delay(SSH_RETRY_DELAY_MS);
-    return callViaSshOnce(method, pathname, operation, body, timeoutMs);
+    return callViaSshOnce(sshCfg, method, pathname, operation, body, timeoutMs);
   }
 }
 
@@ -383,8 +464,9 @@ async function fetchJsonHttp(
   apiKey: string,
   body: unknown,
   timeoutMs: number,
+  caBundle?: string,
 ): Promise<BridgeResponse> {
-  const dispatcher = getHttpDispatcher();
+  const dispatcher = getHttpDispatcher(caBundle);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
     Accept: 'application/json',
@@ -416,22 +498,23 @@ async function fetchJsonHttp(
 }
 
 async function callViaHttp(
+  httpCfg: { baseUrl: string; apiKey: string; caBundle?: string },
   method: HttpMethod,
   pathname: string,
   body?: unknown,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<BridgeResponse> {
-  const baseUrl = process.env.STUDIO_BASE_URL?.trim().replace(/\/+$/, '');
-  const apiKey = process.env.STUDIO_API_KEY?.trim();
+  const baseUrl = httpCfg.baseUrl.trim().replace(/\/+$/, '');
+  const apiKey = httpCfg.apiKey.trim();
   if (!baseUrl || !apiKey) {
-    throw new Error('STUDIO_BASE_URL and STUDIO_API_KEY are required for HTTP transport');
+    throw new Error('baseUrl and apiKey are required for Studio HTTPS adapter');
   }
 
   const mapped = mapWorkspacePathToStudioV1(pathname);
-  const primaryRes = await fetchJsonHttp(`${baseUrl}${mapped.primaryPath}`, method, apiKey, body, timeoutMs);
+  const primaryRes = await fetchJsonHttp(`${baseUrl}${mapped.primaryPath}`, method, apiKey, body, timeoutMs, httpCfg.caBundle);
 
   if ((primaryRes.status === 404 || primaryRes.status === 405 || primaryRes.status === 501) && mapped.fallbackPath) {
-    const fallbackRes = await fetchJsonHttp(`${baseUrl}${mapped.fallbackPath}`, method, apiKey, body, timeoutMs);
+    const fallbackRes = await fetchJsonHttp(`${baseUrl}${mapped.fallbackPath}`, method, apiKey, body, timeoutMs, httpCfg.caBundle);
     if (fallbackRes.status === 404 && method === 'GET' && mapped.isWorkspaceResource) {
       return {
         status: 200,
@@ -444,22 +527,59 @@ async function callViaHttp(
   return primaryRes;
 }
 
+export async function callStudioAdapter<T = unknown>(
+  adapter: StudioApiBackendConfig,
+  method: HttpMethod,
+  pathname: string,
+  operation = method === 'GET' ? 'project.read' : 'workflow.save',
+  body?: unknown,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<BridgeResponse<T>> {
+  if (adapter.transport === 'ssh') {
+    return (await callViaSsh(
+      {
+        target: adapter.sshTarget || '',
+        remoteNode: adapter.remoteNode,
+        remoteAgentCli: adapter.remoteAgentCli,
+      },
+      method,
+      pathname,
+      operation,
+      body,
+      timeoutMs,
+    )) as BridgeResponse<T>;
+  }
+  return (await callViaHttp(
+    {
+      baseUrl: adapter.baseUrl || '',
+      apiKey: adapter.apiKey || '',
+      caBundle: adapter.caBundle,
+    },
+    method,
+    pathname,
+    body,
+    timeoutMs,
+  )) as BridgeResponse<T>;
+}
+
 export async function callStudio<T = unknown>(
   method: HttpMethod,
   pathname: string,
   operation = method === 'GET' ? 'project.read' : 'workflow.save',
   body?: unknown,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; adapter?: StudioApiBackendConfig },
 ): Promise<BridgeResponse<T>> {
-  const mode = getTransportMode();
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  if (mode === 'ssh') {
-    return (await callViaSsh(method, pathname, operation, body, timeoutMs)) as BridgeResponse<T>;
+  if (options?.adapter) {
+    return callStudioAdapter<T>(options.adapter, method, pathname, operation, body, timeoutMs);
   }
-  if (mode === 'http') {
-    return (await callViaHttp(method, pathname, body, timeoutMs)) as BridgeResponse<T>;
+
+  const activeAdapter = await resolveActiveStudioApiAdapter();
+  if (activeAdapter) {
+    return callStudioAdapter<T>(activeAdapter, method, pathname, operation, body, timeoutMs);
   }
+
   return handleDemoRequest(method, pathname, body) as BridgeResponse<T>;
 }
 
@@ -475,24 +595,65 @@ export async function fetchMediaPreviewDataUrl(mediaPathOrUrl: string): Promise<
     const header = trimmed.slice(5, commaIdx);
     const mimeType = header.split(';')[0] || 'image/png';
     const dataPart = trimmed.slice(commaIdx + 1);
-    const bytes = header.includes(';base64')
-      ? Buffer.from(dataPart, 'base64').byteLength
-      : Buffer.byteLength(decodeURIComponent(dataPart), 'utf-8');
+    let bytes: number;
+    try {
+      bytes = header.includes(';base64')
+        ? Buffer.from(dataPart, 'base64').byteLength
+        : Buffer.byteLength(decodeURIComponent(dataPart), 'utf-8');
+    } catch {
+      return { error: 'Invalid data URL encoding' };
+    }
     if (bytes > MAX_MEDIA_BYTES) {
       return { error: `Media preview exceeds ${MAX_MEDIA_BYTES} byte limit (${bytes} bytes)` };
     }
     return { dataUrl: trimmed, mimeType, bytes };
   }
 
-  const mode = getTransportMode();
+  // Local workspace file preview (scoped strictly under plugin data directory)
+  const localCandidate = trimmed.startsWith('file://') ? fileURLToPath(trimmed) : trimmed;
+  if (path.isAbsolute(localCandidate) && !trimmed.startsWith('/api/')) {
+    const allowedRoot = path.resolve(getDataDir());
+    const resolved = path.resolve(localCandidate);
+    if (resolved.startsWith(`${allowedRoot}${path.sep}`)) {
+      try {
+        const stat = await fs.stat(resolved);
+        if (stat.size > MAX_MEDIA_BYTES) {
+          return { error: `Preview exceeds 1.5 MiB limit (${stat.size} bytes)` };
+        }
+        const mimeType = inferMimeFromFilename(resolved);
+        if (!mimeType.startsWith('image/')) {
+          return { error: `Preview is not an image (${mimeType})` };
+        }
+        const buf = await fs.readFile(resolved);
+        return {
+          dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+          mimeType,
+          bytes: buf.byteLength,
+        };
+      } catch (err) {
+        return { error: `Local preview read failed: ${(err as Error).message}` };
+      }
+    }
+  }
 
-  if (mode === 'demo') {
+  if (backendRegistry.isExplicitDemoMode()) {
     const label = trimmed.split('/').filter(Boolean).slice(-2).join('/') || 'Preview';
     return renderDemoPreviewSvg(label);
   }
 
-  if (mode === 'ssh') {
-    const res = await callViaSsh('GET', trimmed, 'project.read', undefined, 20_000);
+  const activeAdapter = await resolveActiveStudioApiAdapter();
+
+  if (activeAdapter?.transport === 'ssh') {
+    let remotePath = trimmed;
+    if (!remotePath.startsWith('/')) {
+      try {
+        const parsedTarget = new URL(remotePath);
+        remotePath = `${parsedTarget.pathname}${parsedTarget.search}`;
+      } catch {
+        return { error: `Invalid media URL: ${trimmed}` };
+      }
+    }
+    const res = await callStudioAdapter(activeAdapter, 'GET', remotePath, 'project.read', undefined, 20_000);
     if (res.status >= 400) {
       return { error: `Remote preview failed (${res.status})` };
     }
@@ -514,13 +675,22 @@ export async function fetchMediaPreviewDataUrl(mediaPathOrUrl: string): Promise<
     return { error: 'Unsupported remote media preview payload' };
   }
 
-  // HTTP mode
-  const baseUrl = process.env.STUDIO_BASE_URL?.trim().replace(/\/+$/, '') || '';
-  const apiKey = process.env.STUDIO_API_KEY?.trim() || '';
+  // HTTP URL (either ComfyUI /view URL or Studio HTTPS Adapter)
+  if (!activeAdapter && trimmed.startsWith('/api/')) {
+    const label = trimmed.split('/').filter(Boolean).slice(-2).join('/') || 'Preview';
+    return renderDemoPreviewSvg(label);
+  }
+
+  const baseUrl = activeAdapter?.baseUrl?.trim().replace(/\/+$/, '') || '';
+  const apiKey = activeAdapter?.apiKey?.trim() || '';
   let targetUrl = trimmed;
   let attachAuth = false;
 
   if (trimmed.startsWith('/')) {
+    if (!baseUrl) {
+      const label = trimmed.split('/').filter(Boolean).slice(-2).join('/') || 'Preview';
+      return renderDemoPreviewSvg(label);
+    }
     const mapped = mapWorkspacePathToStudioV1(trimmed);
     targetUrl = `${baseUrl}${mapped.primaryPath}`;
     attachAuth = true;
@@ -538,7 +708,7 @@ export async function fetchMediaPreviewDataUrl(mediaPathOrUrl: string): Promise<
     }
   }
 
-  const dispatcher = attachAuth ? getHttpDispatcher() : undefined;
+  const dispatcher = attachAuth ? getHttpDispatcher(activeAdapter?.caBundle) : undefined;
   const headers: Record<string, string> = {};
   if (attachAuth && apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;

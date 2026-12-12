@@ -1,8 +1,10 @@
 /**
  * MCP App tool & resource registration for Director Studio.
- * Exposes 1 model-visible entrypoint tool (`director_open_studio`),
- * 1 `ui://` HTML resource (`ui://director-studio/app.html`),
- * and 9 `visibility: ['app']` UI-only backend tools.
+ * Exposes:
+ *  - `director_open_studio` (model-visible UI cockpit launcher)
+ *  - `ui://director-studio/app.html` (MCP App single-file UI resource)
+ *  - 10 `visibility: ['app']` UI-only backend tools (Colab OAuth, Racer, Backend Registry CRUD,
+ *    Requests, Assets & RefPacks, OBVPM Timeline, Workflows, Media Preview, Settings).
  */
 
 import fs from 'node:fs/promises';
@@ -16,16 +18,25 @@ import {
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
+import { H3_COLD_START_CAPSULES, type H3ColdStartCapsule } from '../shared/h3-catalog.js';
+import {
+  backendRegistry,
+  sanitizeBackendView,
+  type GlobalRoutingPolicy,
+} from './backends/backend-registry.js';
+import { probeComfyNode, type ComfyNodeBackendConfig } from './backends/comfyui-client.js';
 import {
   callStudio,
+  callStudioAdapter,
   fetchMediaPreviewDataUrl,
   getConnectionInfo,
-  getTransportMode,
   loadSettings,
+  resolveActiveStudioApiAdapter,
   saveSettings,
   type StudioConnectionInfo,
 } from './bridge.js';
-import { H3_COLD_START_CAPSULES, type H3ColdStartCapsule } from '../shared/h3-catalog.js';
+import { colabEngine } from './colab/colab-engine.js';
+import { studioWorkspace } from './workspace/studio-workspace.js';
 
 export const APP_VERSION = '1.0.0';
 export const RESOURCE_URI = 'ui://director-studio/app.html';
@@ -34,9 +45,33 @@ const TAB_ENUM = z.enum(['compute', 'requests', 'assets', 'timeline', 'workflows
 const POLICY_ENUM = z.enum(['local_gpu', 'colab_live', 'dry_run']);
 
 const OP_READ = 'project.read';
+const OP_TASK_READ = 'simulation.read';
 const OP_PREVIEW = 'workflow.preview';
 const OP_SAVE = 'workflow.save';
 const OP_SIMULATE = 'workflow.simulate';
+
+const JOB_TIMEOUT_MS = 120_000;
+const DEMO_PROJECT_ID = 'proj-neon-noir';
+
+function encodeModelIdPath(modelId: string): string {
+  return modelId
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function toComputePolicy(policy: unknown): string | undefined {
+  switch (policy) {
+    case 'local_gpu':
+      return 'local_only';
+    case 'colab_live':
+      return 'colab_tier';
+    case 'dry_run':
+      return 'dry_run';
+    default:
+      return undefined;
+  }
+}
 
 const BYTES_PER_GB = 1024 ** 3;
 const BYTES_PER_MB = 1024 ** 2;
@@ -47,6 +82,12 @@ const APP_ONLY_META = {
     visibility: ['app'] as ('app' | 'model')[],
   },
 };
+
+async function isProxiedMode(): Promise<'demo' | 'studio_api' | 'standalone'> {
+  if (backendRegistry.isExplicitDemoMode()) return 'demo';
+  const adapter = await resolveActiveStudioApiAdapter();
+  return adapter ? 'studio_api' : 'standalone';
+}
 
 function resolveUiHtmlPath(): string {
   const override = process.env.DIRECTOR_STUDIO_APP_UI_HTML?.trim();
@@ -126,7 +167,11 @@ function normalizeLocalGpu(raw: Record<string, unknown>) {
             : 0;
 
   const freeGb = freeGbExplicit ?? Number(Math.max(0, totalGb - usedGb).toFixed(1));
-  const online = Boolean(raw.online ?? raw.available ?? (raw.comfyStatus !== 'offline' && raw.comfyuiStatus !== 'offline'));
+  const hasStatusSignal =
+    'online' in raw || 'available' in raw || 'comfyStatus' in raw || 'comfyuiStatus' in raw || totalGb > 0;
+  const online = hasStatusSignal
+    ? Boolean(raw.online ?? raw.available ?? (raw.comfyStatus !== 'offline' && raw.comfyuiStatus !== 'offline'))
+    : false;
 
   let comfyStatus: string | undefined;
   if (typeof raw.comfyStatus === 'string') {
@@ -187,6 +232,7 @@ function normalizeColabAccount(raw: Record<string, unknown>) {
     activeCount: Number(raw.activeGpuCount ?? raw.assignmentsCount ?? raw.activeCount ?? 0),
     maxSlots: Number(raw.maxSlots ?? 4),
     ccuRemaining,
+    frozen: Boolean(raw.frozen),
     status,
   };
 }
@@ -202,15 +248,17 @@ function normalizeColabRuntime(raw: Record<string, unknown>) {
         : 'running';
 
   const expiresAt =
-    typeof raw.expiresAt === 'string'
-      ? raw.expiresAt
-      : typeof raw.tokenExpiresInSeconds === 'number'
-        ? new Date(Date.now() + raw.tokenExpiresInSeconds * 1000).toISOString()
-        : undefined;
+    typeof raw.tokenExpiresAt === 'string'
+      ? raw.tokenExpiresAt
+      : typeof raw.expiresAt === 'string'
+        ? raw.expiresAt
+        : typeof raw.tokenExpiresInSeconds === 'number'
+          ? new Date(Date.now() + raw.tokenExpiresInSeconds * 1000).toISOString()
+          : undefined;
 
   return {
     id: String(raw.endpoint || raw.id || ''),
-    account: String(raw.accountEmail || raw.accountLabel || raw.accountId || raw.account || ''),
+    account: String(raw.accountLabel || raw.accountEmail || raw.accountId || raw.account || ''),
     gpu: String(raw.accelerator || raw.gpu || 'GPU'),
     vramTotalGb: Number(resources.vramTotalGb ?? raw.vramTotalGb ?? 0),
     vramUsedGb: Number(resources.vramUsedGb ?? raw.vramUsedGb ?? 0),
@@ -219,6 +267,12 @@ function normalizeColabRuntime(raw: Record<string, unknown>) {
     diskTotalGb: Number(resources.diskTotalGb ?? raw.diskTotalGb ?? 0),
     diskUsedGb: Number(resources.diskUsedGb ?? raw.diskUsedGb ?? 0),
     status,
+    driveStatus: typeof raw.driveStatus === 'string' ? raw.driveStatus : undefined,
+    driveAuthUrl: typeof raw.driveAuthUrl === 'string' ? raw.driveAuthUrl : undefined,
+    driveError: typeof raw.driveError === 'string' ? raw.driveError : undefined,
+    comfyStatus: typeof raw.comfyStatus === 'string' ? raw.comfyStatus : undefined,
+    comfyVersion: typeof raw.comfyVersion === 'string' ? raw.comfyVersion : undefined,
+    comfyError: typeof raw.comfyError === 'string' ? raw.comfyError : undefined,
     comfyUrl: typeof raw.comfyUrl === 'string' ? raw.comfyUrl : undefined,
     uptimeSec: typeof raw.uptimeSec === 'number' ? raw.uptimeSec : undefined,
     keepAliveEnabled: typeof raw.keepAliveEnabled === 'boolean' ? raw.keepAliveEnabled : undefined,
@@ -239,11 +293,15 @@ function normalizeColabRace(raw: Record<string, unknown>) {
   }
 
   const wonCards = asArray<Record<string, unknown>>(raw.wonCards);
+  const wonEndpoints = asArray<string>(raw.wonEndpoints);
+  const startedMs = typeof raw.startedAt === 'string' ? Date.parse(raw.startedAt) : NaN;
+  const finishedMs = typeof raw.finishedAt === 'string' ? Date.parse(raw.finishedAt) : NaN;
+  const endMs = status === 'racing' || !Number.isFinite(finishedMs) ? Date.now() : finishedMs;
   const elapsedSec =
     typeof raw.elapsedSec === 'number'
       ? raw.elapsedSec
-      : typeof raw.startedAt === 'string'
-        ? Math.max(0, Math.round((Date.now() - Date.parse(raw.startedAt)) / 1000))
+      : Number.isFinite(startedMs)
+        ? Math.max(0, Math.round((endMs - startedMs) / 1000))
         : 0;
 
   return {
@@ -262,9 +320,7 @@ function normalizeColabRace(raw: Record<string, unknown>) {
     wonRuntimeId:
       typeof raw.wonRuntimeId === 'string'
         ? raw.wonRuntimeId
-        : typeof wonCards[0]?.endpoint === 'string'
-          ? wonCards[0].endpoint
-          : undefined,
+        : wonEndpoints[0] ?? (typeof wonCards[0]?.endpoint === 'string' ? wonCards[0].endpoint : undefined),
     message: typeof raw.statusMessage === 'string' ? raw.statusMessage : typeof raw.message === 'string' ? raw.message : undefined,
     startedAt: String(raw.startedAt || new Date().toISOString()),
   };
@@ -327,6 +383,16 @@ function normalizeRequestItem(raw: Record<string, unknown>) {
   };
 }
 
+function normalizeTaskItem(raw: Record<string, unknown>) {
+  return {
+    ...raw,
+    id: String(raw.id ?? raw.taskId ?? ''),
+    title: String(raw.title || raw.templateName || raw.id || 'Task'),
+    status: normalizeRequestStatus(raw.status),
+    kind: 'task' as const,
+  };
+}
+
 function okResult(text: string, structuredContent: Record<string, unknown>) {
   return {
     content: [{ type: 'text' as const, text }],
@@ -343,7 +409,7 @@ function errResult(message: string, structuredContent: Record<string, unknown> =
 }
 
 function formatConnectionSummary(conn: StudioConnectionInfo, overview: Record<string, unknown>): string {
-  const gpuName = String(overview.localGpuName || 'Local GPU');
+  const gpuName = String(overview.localGpuName || 'None');
   const vramUsed = Number(overview.localVramUsedGb ?? 0);
   const vramTotal = Number(overview.localVramTotalGb ?? 0);
   const colabCount = Number(overview.activeColabCount ?? 0);
@@ -353,18 +419,49 @@ function formatConnectionSummary(conn: StudioConnectionInfo, overview: Record<st
 
   return [
     `Director Studio (${conn.label})`,
-    `Local GPU: ${gpuName} (${vramUsed}/${vramTotal} GB VRAM)`,
     `Colab: ${colabCount} live runtime(s), ${races} active race(s)`,
+    `Local Backend: ${gpuName} (${vramUsed}/${vramTotal} GB VRAM)`,
     `Queue: ${running} running, ${queued} queued`,
   ].join(' | ');
 }
 
 async function fetchOverviewStructured() {
+  const mode = await isProxiedMode();
+  if (mode === 'standalone') {
+    const [conn, colabSnap, localProbe, reqs, assets, wf] = await Promise.all([
+      getConnectionInfo(),
+      colabEngine.getDashboardSnapshot(false),
+      backendRegistry.probeLocalBackends(),
+      studioWorkspace.listRequests({ limit: 100 }),
+      studioWorkspace.listAssetsData(),
+      studioWorkspace.getWorkflowsData(),
+    ]);
+
+    const structured: Record<string, unknown> = {
+      connection: conn,
+      localGpuOnline: localProbe.primaryLocalGpu.online,
+      localGpuName: localProbe.primaryLocalGpu.name,
+      localVramUsedGb: localProbe.primaryLocalGpu.vramUsedGb,
+      localVramTotalGb: localProbe.primaryLocalGpu.vramTotalGb,
+      activeColabCount: colabSnap.runtimes.filter((r) => r.status === 'running').length,
+      activeRacesCount: colabSnap.races.filter((r) => r.status === 'racing').length,
+      queuedRequests: reqs.requests.filter((r) => r.status === 'queued').length,
+      runningRequests: reqs.requests.filter((r) => r.status === 'running').length,
+      assetsCount: assets.assets.length,
+      refpacksCount: assets.refpacks.length,
+      modelsCount: wf.models.length,
+      deploymentsCount: wf.deployments.length,
+      updatedAt: new Date().toISOString(),
+    };
+    return { conn, structured };
+  }
+
+  // Demo or Studio API Adapter mode
   const [connection, overviewRes, backendsRes, tasksRes] = await Promise.allSettled([
     getConnectionInfo(),
     callStudio('GET', '/api/personal/workspace/studio/overview', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/compute/backends', OP_READ),
-    callStudio('GET', '/api/personal/workspace/tasks', OP_READ),
+    callStudio('GET', '/api/personal/workspace/tasks', OP_TASK_READ),
   ]);
 
   const conn: StudioConnectionInfo =
@@ -387,11 +484,19 @@ async function fetchOverviewStructured() {
 
   const acct = asRecord(ov.account);
   const pool = asRecord(ov.colabPool ?? bk.colabPool);
+  const poolAssignments = asArray<Record<string, unknown>>(pool.accounts).reduce(
+    (sum, a) =>
+      sum +
+      (typeof a.assignmentsCount === 'number'
+        ? a.assignmentsCount
+        : asArray(a.assignments).length),
+    0,
+  );
   const localRaw = asRecord(
     Object.keys(asRecord(bk.localGpu)).length > 0 ? bk.localGpu : ov.localGpu,
   );
   const localGpu = normalizeLocalGpu(localRaw);
-  const tasks = asArray(tk.tasks);
+  const tasks = asArray<Record<string, unknown>>(tk.tasks).map(normalizeTaskItem);
 
   const localVramTotalGb =
     typeof ov.localVramTotalGb === 'number'
@@ -419,8 +524,8 @@ async function fetchOverviewStructured() {
         pool.runningCount ??
         (asArray(pool.runtimes).length || undefined) ??
         bk.activeRuntimeCount ??
-        asArray(bk.runtimes).length ??
-        0,
+        (asArray(bk.runtimes).length || undefined) ??
+        poolAssignments,
     ),
     activeRacesCount: Number(ov.activeRacesCount ?? ov.activeRaces ?? pool.activeRacesCount ?? 0),
     queuedRequests: Number(ov.queuedRequests ?? ov.queuedTasks ?? tasks.filter((t) => t.status === 'queued').length),
@@ -573,6 +678,52 @@ function buildColdStartState(capsules: H3ColdStartCapsule[]) {
 }
 
 async function fetchComputeStructured(force = false) {
+  const mode = await isProxiedMode();
+  if (mode === 'standalone') {
+    const [connection, colabSnap, localProbe, reg, coldStart] = await Promise.all([
+      getConnectionInfo(),
+      colabEngine.getDashboardSnapshot(force),
+      backendRegistry.probeLocalBackends(),
+      backendRegistry.getState(),
+      studioWorkspace.getColdStartState(),
+    ]);
+
+    return {
+      connection,
+      routingPolicy: reg.routingPolicy,
+      pinnedBackendId: reg.pinnedBackendId,
+      backends: reg.backends.map(sanitizeBackendView),
+      localBackends: localProbe.perBackend,
+      localGpu: {
+        online: localProbe.primaryLocalGpu.online,
+        name: localProbe.primaryLocalGpu.name,
+        arch: localProbe.primaryLocalGpu.arch,
+        vramTotalGb: localProbe.primaryLocalGpu.vramTotalGb,
+        vramUsedGb: localProbe.primaryLocalGpu.vramUsedGb,
+        vramFreeGb: localProbe.primaryLocalGpu.vramFreeGb,
+        comfyStatus: localProbe.primaryLocalGpu.comfyStatus,
+        loadedModels: [],
+      },
+      colab: {
+        config: {
+          routingPolicy: colabSnap.config.routingPolicy,
+          activeAccountId: colabSnap.config.activeAccountId,
+          proxyEnabled: colabSnap.config.proxyEnabled,
+          defaultKeepAlive: colabSnap.config.defaultKeepAlive,
+          driveRootPath: colabSnap.config.driveRootPath,
+          capsuleArchiveName: colabSnap.config.capsuleArchiveName,
+          comfyPort: colabSnap.config.comfyPort,
+        },
+        accounts: colabSnap.accounts.map((a) => normalizeColabAccount(a as unknown as Record<string, unknown>)),
+        runtimes: colabSnap.runtimes.map((r) => normalizeColabRuntime(r as unknown as Record<string, unknown>)),
+        races: colabSnap.races.map((r) => normalizeColabRace(r as unknown as Record<string, unknown>)),
+        presets: colabSnap.presets,
+      },
+      coldStart,
+    };
+  }
+
+  // Demo or Studio API Adapter mode
   const [connRes, backendsRes, colabRes, templatesRes] = await Promise.allSettled([
     getConnectionInfo(),
     callStudio('GET', '/api/personal/workspace/studio/compute/backends', OP_READ),
@@ -637,44 +788,115 @@ async function fetchComputeStructured(force = false) {
   };
 }
 
+async function settleBodies(calls: Array<Promise<{ status: number; body: unknown }>>): Promise<Record<string, unknown>[]> {
+  const results = await Promise.allSettled(calls);
+  const firstRejection = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (firstRejection && results.every((r) => r.status === 'rejected')) {
+    throw firstRejection.reason instanceof Error ? firstRejection.reason : new Error(String(firstRejection.reason));
+  }
+  return results.map((r) => (r.status === 'fulfilled' && r.value.status < 400 ? asRecord(r.value.body) : {}));
+}
+
+function normalizeShot(raw: Record<string, unknown>, idx: number, projectId: string) {
+  const index = Number(raw.index ?? raw.shotNumber ?? idx + 1);
+  const clipPath = typeof raw.clipPath === 'string' ? raw.clipPath : undefined;
+  const rawStatus = typeof raw.status === 'string' ? raw.status : undefined;
+  const status =
+    rawStatus && ['draft', 'generating', 'generated', 'upscaled', 'approved', 'needs_revision'].includes(rawStatus)
+      ? rawStatus
+      : clipPath
+        ? 'generated'
+        : 'draft';
+  const rawScore = typeof raw.score === 'number' ? raw.score : undefined;
+  const durationSec =
+    typeof raw.durationSec === 'number'
+      ? raw.durationSec
+      : typeof raw.durationSeconds === 'number'
+        ? raw.durationSeconds
+        : 0;
+  return {
+    ...raw,
+    id: String(raw.id ?? clipPath ?? raw.uid ?? `${projectId}-shot-${index}`),
+    index,
+    title: String(raw.title ?? raw.name ?? (clipPath ? clipPath.split('/').pop() : `Shot ${index}`)),
+    mode: raw.mode === 'film' || raw.mode === 'vlog' ? raw.mode : 'obvpm',
+    status,
+    durationSec: Number(durationSec.toFixed(2)),
+    camera:
+      typeof raw.camera === 'string'
+        ? raw.camera
+        : typeof raw.width === 'number' && typeof raw.height === 'number'
+          ? `${raw.width}×${raw.height} · ${String(raw.relation ?? 'root')}${raw.hasLatent ? ' · mctx' : ''}`
+          : undefined,
+    prompt: typeof raw.prompt === 'string' ? raw.prompt : undefined,
+    dialogue: typeof raw.dialogue === 'string' ? raw.dialogue : undefined,
+    previewUrl:
+      typeof raw.previewUrl === 'string' ? raw.previewUrl : typeof raw.thumbUrl === 'string' ? raw.thumbUrl : undefined,
+    clipUrl: typeof raw.clipUrl === 'string' ? raw.clipUrl : typeof raw.viewUrl === 'string' ? raw.viewUrl : undefined,
+    score: rawScore === undefined ? undefined : rawScore <= 1 ? Math.round(rawScore * 100) : rawScore,
+  };
+}
+
+function normalizeSupervisionNote(raw: Record<string, unknown>, idx: number) {
+  const sev = raw.severity === 'warn' || raw.severity === 'blocker' ? raw.severity : 'note';
+  return {
+    ...raw,
+    id: String(raw.id ?? `note-${idx}`),
+    author: String(raw.author ?? 'Co-Director'),
+    severity: sev,
+    text: String(raw.text ?? raw.message ?? ''),
+    resolved: Boolean(raw.resolved),
+    createdAt: String(raw.createdAt ?? new Date().toISOString()),
+  };
+}
+
 async function fetchRequestsStructured(filters: {
   status?: string;
   product?: string;
   search?: string;
   limit?: number;
 } = {}) {
-  const [reqRes, taskRes] = await Promise.all([
+  const mode = await isProxiedMode();
+  if (mode === 'standalone') {
+    return studioWorkspace.listRequests(filters);
+  }
+
+  const [reqBody, taskBody] = await settleBodies([
     callStudio('POST', '/api/personal/workspace/studio/requests/query', OP_PREVIEW, {
       status: filters.status,
       product: filters.product,
       search: filters.search,
       limit: filters.limit ?? 50,
     }),
-    callStudio('GET', '/api/personal/workspace/tasks', OP_READ),
+    callStudio('GET', '/api/personal/workspace/tasks', OP_TASK_READ),
   ]);
 
-  const reqBody = asRecord(reqRes.body);
-  const taskBody = asRecord(taskRes.body);
   return {
     requests: asArray<Record<string, unknown>>(reqBody.requests ?? reqBody.items).map(normalizeRequestItem),
-    tasks: asArray(taskBody.tasks ?? taskBody.items),
+    tasks: asArray<Record<string, unknown>>(taskBody.tasks ?? taskBody.items).map(normalizeTaskItem),
   };
 }
 
 async function fetchAssetsStructured(filters: { kind?: string; search?: string } = {}) {
-  const [assetsRes, refpacksRes, lorasRes, storageRes] = await Promise.all([
+  const mode = await isProxiedMode();
+  if (mode === 'standalone') {
+    return studioWorkspace.listAssetsData(filters);
+  }
+
+  const [aBody, rBody, lBody, sBody] = await settleBodies([
     callStudio('GET', '/api/personal/workspace/assets', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/refpacks', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/lora-assets', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/storage/library', OP_READ),
   ]);
-  const aBody = asRecord(assetsRes.body);
-  const rBody = asRecord(refpacksRes.body);
-  const lBody = asRecord(lorasRes.body);
-  const sBody = asRecord(storageRes.body);
   const storageRaw = asRecord(sBody.storage ?? sBody);
 
-  let assets = asArray<Record<string, unknown>>(aBody.assets ?? aBody.items);
+  let assets = asArray<Record<string, unknown>>(aBody.assets ?? aBody.items).map((a) => ({
+    ...a,
+    id: String(a.id ?? a.assetId ?? ''),
+    name: String(a.name ?? a.filename ?? a.id ?? 'Asset'),
+    kind: String(a.kind ?? 'other'),
+  }));
   if (filters.kind && filters.kind !== 'all') {
     assets = assets.filter((a) => a.kind === filters.kind);
   }
@@ -732,22 +954,42 @@ async function fetchAssetsStructured(filters: { kind?: string; search?: string }
 }
 
 async function fetchTimelineStructured(projectId?: string) {
-  const defaultProj = projectId || 'proj-neon-noir';
-  const [obvpmRes, filmRes, vlogRes, supRes] = await Promise.all([
+  const mode = await isProxiedMode();
+  if (mode === 'standalone') {
+    return studioWorkspace.getTimelineData(projectId);
+  }
+
+  const isDemo = mode === 'demo';
+  const [obvpmBody, vlogBody] = await settleBodies([
     callStudio('GET', '/api/personal/workspace/studio/obvpm/overview', OP_READ),
-    callStudio('POST', '/api/personal/workspace/studio/film/state', OP_PREVIEW, { projectId }),
     callStudio('GET', '/api/personal/workspace/studio/vlog/overview', OP_READ),
-    callStudio(
-      'GET',
-      `/api/personal/workspace/studio/film/supervision/${encodeURIComponent(defaultProj)}`,
-      OP_READ,
-    ),
   ]);
 
-  const filmBody = asRecord(filmRes.body);
-  const obvpmBody = asRecord(obvpmRes.body);
-  const vlogBody = asRecord(vlogRes.body);
-  const supBody = asRecord(supRes.body);
+  const overviewProjects = asArray<unknown>(obvpmBody.projects);
+  const firstOverviewProject = overviewProjects.length
+    ? (() => {
+        const p = overviewProjects[0];
+        return typeof p === 'string' ? p : String(asRecord(p).id ?? asRecord(p).name ?? '');
+      })()
+    : '';
+  const resolvedProject =
+    projectId ||
+    (typeof obvpmBody.activeProjectId === 'string' ? obvpmBody.activeProjectId : '') ||
+    firstOverviewProject ||
+    (isDemo ? DEMO_PROJECT_ID : '');
+
+  const [filmBody, supBody] = await settleBodies([
+    callStudio('POST', '/api/personal/workspace/studio/film/state', OP_PREVIEW, {
+      ...(resolvedProject ? { project: resolvedProject, projectId: resolvedProject } : {}),
+    }),
+    resolvedProject
+      ? callStudio(
+          'GET',
+          `/api/personal/workspace/studio/film/supervision/${encodeURIComponent(resolvedProject)}`,
+          OP_READ,
+        )
+      : Promise.resolve({ status: 204, body: {} }),
+  ]);
 
   const rawProjects = asArray<unknown>(filmBody.projects ?? obvpmBody.projects);
   const projects = rawProjects.map((item) => {
@@ -765,7 +1007,11 @@ async function fetchTimelineStructured(projectId?: string) {
   });
 
   const activeProjectId = String(
-    filmBody.activeProjectId ?? obvpmBody.activeProjectId ?? projectId ?? projects[0]?.id ?? defaultProj,
+    filmBody.activeProjectId ??
+      (typeof filmBody.project === 'string' ? filmBody.project : undefined) ??
+      (resolvedProject || undefined) ??
+      projects[0]?.id ??
+      '',
   );
 
   const rawVlog = asRecord(vlogBody.vlog ?? vlogBody);
@@ -782,25 +1028,27 @@ async function fetchTimelineStructured(projectId?: string) {
   return {
     projects,
     activeProjectId,
-    shots: asArray(filmBody.shots ?? obvpmBody.shots),
-    supervision: asArray(supBody.notes),
+    shots: asArray<Record<string, unknown>>(filmBody.shots ?? obvpmBody.shots).map((s, i) =>
+      normalizeShot(asRecord(s), i, activeProjectId),
+    ),
+    supervision: asArray<Record<string, unknown>>(supBody.notes).map((n, i) => normalizeSupervisionNote(asRecord(n), i)),
     vlog,
   };
 }
 
 async function fetchWorkflowsStructured() {
-  const [modelsRes, templatesRes, workflowsRes, deploymentsRes, capsulesRes] = await Promise.all([
+  const mode = await isProxiedMode();
+  if (mode === 'standalone') {
+    return studioWorkspace.getWorkflowsData();
+  }
+
+  const [mBody, tBody, wBody, dBody, cBody] = await settleBodies([
     callStudio('GET', '/api/personal/workspace/studio/models', OP_READ),
     callStudio('GET', '/api/personal/workspace/templates', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/workflows', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/deployments', OP_READ),
     callStudio('GET', '/api/personal/workspace/studio/capsules', OP_READ),
   ]);
-  const mBody = asRecord(modelsRes.body);
-  const tBody = asRecord(templatesRes.body);
-  const wBody = asRecord(workflowsRes.body);
-  const dBody = asRecord(deploymentsRes.body);
-  const cBody = asRecord(capsulesRes.body);
 
   const rawTemplates = asArray<Record<string, unknown>>(tBody.templates ?? tBody.items);
   const capsulesFromTemplates = rawTemplates
@@ -930,7 +1178,7 @@ export function registerStudioTools(server: McpServer): void {
     'Director Studio UI',
     RESOURCE_URI,
     {
-      description: 'Interactive cockpit UI for Director Studio (Compute, Requests, Assets, Timeline, Workflows, Settings)',
+      description: 'Interactive cockpit UI for Director Studio (Colab Cloud GPU, Pluggable Backends, Requests, Assets, Timeline, Workflows)',
       mimeType: RESOURCE_MIME_TYPE,
       _meta: {
         ui: {
@@ -957,14 +1205,14 @@ export function registerStudioTools(server: McpServer): void {
     },
   );
 
-  // 2. Single Model-Visible Entrypoint Tool
+  // 2. Model-Visible UI Entrypoint Tool
   registerAppTool(
     server,
     'director_open_studio',
     {
       title: 'Director Studio',
       description:
-        'Open the Director Studio interactive cockpit (GPU compute & Colab racer, render requests, assets & RefPacks, timeline review, models & workflows). All arguments are optional.',
+        'Open the Director Studio interactive cockpit (Built-in Colab GPU Racer & OAuth pool, pluggable local ComfyUI/Studio backends, render requests, assets & RefPacks, OBVPM timeline review, models & workflows). All arguments are optional.',
       inputSchema: {
         tab: TAB_ENUM.optional().describe('Initial cockpit tab to focus'),
         focusId: z.string().optional().describe('Optional resource/request/shot ID to highlight'),
@@ -1028,7 +1276,7 @@ export function registerStudioTools(server: McpServer): void {
     'app_studio_compute',
     {
       title: 'Studio Compute Status',
-      description: 'Fetch Local GPU telemetry and Colab GPU Racer dashboard.',
+      description: 'Fetch Built-in Colab GPU Racer dashboard and pluggable local backend telemetry.',
       inputSchema: {
         force: z.boolean().optional(),
       },
@@ -1044,20 +1292,33 @@ export function registerStudioTools(server: McpServer): void {
     },
   );
 
-  // 5. App-Only: Compute Action
+  // 5. App-Only: Compute & Built-in Colab OAuth / Racer Actions
   registerAppTool(
     server,
     'app_studio_compute_action',
     {
       title: 'Studio Compute Action',
-      description: 'Execute local VRAM free or Colab GPU racer/runtime actions.',
+      description: 'Execute built-in Colab OAuth, GPU racer, runtime Drive/ComfyUI boot, or local VRAM actions.',
       inputSchema: {
         action: z.string().min(1),
         payload: z.record(z.unknown()).optional(),
         runtimeId: z.string().optional(),
         raceId: z.string().optional(),
+        backendId: z.string().optional(),
         account: z.string().optional(),
         accountId: z.string().optional(),
+        loginId: z.string().optional(),
+        code: z.string().optional(),
+        jsonText: z.string().optional(),
+        label: z.string().optional(),
+        preferredGpu: z.string().optional(),
+        frozen: z.boolean().optional(),
+        force: z.boolean().optional(),
+        keepAliveEnabled: z.boolean().optional(),
+        driveRootPath: z.string().optional(),
+        capsuleArchiveName: z.string().optional(),
+        proxyUrl: z.string().optional(),
+        proxyEnabled: z.boolean().optional(),
         gpus: z.array(z.string()).optional(),
         gpuTypes: z.array(z.string()).optional(),
         count: z.number().int().min(1).max(4).optional(),
@@ -1070,6 +1331,266 @@ export function registerStudioTools(server: McpServer): void {
     },
     async (args) => {
       try {
+        const mode = await isProxiedMode();
+
+        // Standalone Built-in Colab & Multi-Backend actions
+        if (mode === 'standalone') {
+          switch (args.action) {
+            case 'colab_oauth_start': {
+              const oauth = colabEngine.startOAuthLogin({
+                label: args.label,
+                preferredGpu: args.preferredGpu,
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult('Google OAuth link generated.', {
+                ok: true,
+                oauth,
+                message: '已生成 Google OAuth 授权链接，请在浏览器完成授权后粘贴授权码。',
+                compute,
+              });
+            }
+
+            case 'colab_oauth_complete': {
+              if (!args.loginId || !args.code) {
+                return errResult('loginId 与授权码 code 均不能为空');
+              }
+              const acct = await colabEngine.completeOAuthLogin({
+                loginId: args.loginId,
+                code: args.code,
+                label: args.label,
+                preferredGpu: args.preferredGpu,
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult(`Connected Colab account ${acct.label}.`, {
+                ok: true,
+                account: acct,
+                message: `已成功绑定 Google Colab 账号「${acct.label}」`,
+                compute,
+              });
+            }
+
+            case 'colab_oauth_cancel': {
+              colabEngine.cancelOAuthLogin(args.loginId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Cancelled OAuth session.', { ok: true, message: '已取消 OAuth 授权会话', compute });
+            }
+
+            case 'colab_import_json': {
+              if (!args.jsonText) return errResult('jsonText 不能为空');
+              const acct = await colabEngine.importCredentialsJson({
+                jsonText: args.jsonText,
+                label: args.label,
+                preferredGpu: args.preferredGpu,
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult(`Imported Colab account ${acct.label}.`, {
+                ok: true,
+                account: acct,
+                message: `已导入 Colab 账号「${acct.label}」`,
+                compute,
+              });
+            }
+
+            case 'colab_import_local': {
+              const res = await colabEngine.importFromLocalMachine();
+              const compute = await fetchComputeStructured(false);
+              return okResult(`Imported ${res.importedCount} local Colab account(s).`, {
+                ok: true,
+                importedCount: res.importedCount,
+                message:
+                  res.importedCount > 0
+                    ? `已从本机导入 ${res.importedCount} 个 Google Colab 账号并刷新 CCU`
+                    : '未在本机默认目录检测到可导入的 Colab 凭据',
+                compute,
+              });
+            }
+
+            case 'colab_account_freeze': {
+              const id = args.accountId || args.account;
+              if (!id) return errResult('accountId is required');
+              const acct = await colabEngine.updateAccount(id, {
+                frozen: args.frozen ?? true,
+                ...(args.label ? { label: args.label } : {}),
+                ...(args.preferredGpu ? { preferredGpu: args.preferredGpu } : {}),
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult('Account updated.', {
+                ok: true,
+                message: `${acct.label} 已${acct.frozen ? '冻结' : '解冻'}`,
+                compute,
+              });
+            }
+
+            case 'colab_account_delete': {
+              const id = args.accountId || args.account;
+              if (!id) return errResult('accountId is required');
+              await colabEngine.deleteAccount(id, Boolean(args.force));
+              const compute = await fetchComputeStructured(false);
+              return okResult('Account deleted.', {
+                ok: true,
+                message: '已移除 Colab 账号',
+                compute,
+              });
+            }
+
+            case 'colab_refresh_accounts': {
+              await colabEngine.refreshAccountsCcu(args.accountId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Colab accounts refreshed.', {
+                ok: true,
+                message: '已刷新 Colab 账号池 CCU 与在线实例',
+                compute,
+              });
+            }
+
+            case 'colab_update_config': {
+              await colabEngine.updateConfig({
+                ...(args.driveRootPath ? { driveRootPath: args.driveRootPath } : {}),
+                ...(args.capsuleArchiveName ? { capsuleArchiveName: args.capsuleArchiveName } : {}),
+                ...(args.proxyUrl !== undefined ? { proxyUrl: args.proxyUrl } : {}),
+                ...(typeof args.proxyEnabled === 'boolean' ? { proxyEnabled: args.proxyEnabled } : {}),
+                ...(typeof args.keepAliveEnabled === 'boolean' ? { defaultKeepAlive: args.keepAliveEnabled } : {}),
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult('Colab engine config saved.', {
+                ok: true,
+                message: '已保存 Colab 云端引擎配置',
+                compute,
+              });
+            }
+
+            case 'race_start': {
+              const race = await colabEngine.startRace({
+                gpus: args.gpus ?? args.gpuTypes,
+                count: args.count ?? 1,
+                accountId: args.accountId ?? args.account,
+                autoMountComfy: args.autoMountComfy !== false,
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult(`Started race ${race.id}.`, {
+                ok: true,
+                race,
+                message: `已启动并发抢卡 (${race.gpus.join(' / ')})`,
+                compute,
+              });
+            }
+
+            case 'race_stop': {
+              await colabEngine.stopRace(args.raceId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Stopped race.', {
+                ok: true,
+                message: '已停止抢卡任务',
+                compute,
+              });
+            }
+
+            case 'runtime_mount_drive': {
+              if (!args.runtimeId) return errResult('runtimeId is required');
+              const session = await colabEngine.mountDriveOnRuntime(args.runtimeId);
+              const compute = await fetchComputeStructured(false);
+              return okResult(`Drive status: ${session.driveStatus}`, {
+                ok: true,
+                session,
+                message:
+                  session.driveStatus === 'mounted'
+                    ? 'Google Drive 已挂载至 /content/drive'
+                    : session.driveError || `Drive 状态: ${session.driveStatus}`,
+                compute,
+              });
+            }
+
+            case 'runtime_boot_comfy': {
+              if (!args.runtimeId) return errResult('runtimeId is required');
+              const session = await colabEngine.bootComfyUiOnRuntime(args.runtimeId, { autoMountDrive: true });
+              const compute = await fetchComputeStructured(false);
+              return okResult(`ComfyUI status: ${session.comfyStatus}`, {
+                ok: true,
+                session,
+                message:
+                  session.comfyStatus === 'ready'
+                    ? `云端 ComfyUI (:8188) 已就绪 (${session.comfyVersion || 'online'})`
+                    : session.comfyError || `ComfyUI 状态: ${session.comfyStatus}`,
+                compute,
+              });
+            }
+
+            case 'keepalive':
+            case 'runtime_keepalive': {
+              if (!args.runtimeId) return errResult('runtimeId is required');
+              const session = await colabEngine.setKeepAlive(args.runtimeId, args.keepAliveEnabled ?? true);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Updated keepalive.', {
+                ok: true,
+                message: `${args.runtimeId} 保活已${session.keepAliveEnabled ? '开启' : '关闭'}`,
+                compute,
+              });
+            }
+
+            case 'refresh_token':
+            case 'runtime_refresh_token': {
+              if (!args.runtimeId) return errResult('runtimeId is required');
+              await colabEngine.refreshRuntimeToken(args.runtimeId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Refreshed runtime token.', {
+                ok: true,
+                message: '已刷新 Colab 运行时代理令牌',
+                compute,
+              });
+            }
+
+            case 'release':
+            case 'stop':
+            case 'release_gpu':
+            case 'runtime_release': {
+              if (!args.runtimeId) return errResult('runtimeId is required');
+              await colabEngine.releaseRuntime(args.runtimeId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Released Colab runtime.', {
+                ok: true,
+                message: `已释放云端实例 ${args.runtimeId}`,
+                compute,
+              });
+            }
+
+            case 'free_colab_vram': {
+              const target = args.runtimeId || (await colabEngine.pickActiveRuntime())?.endpoint;
+              if (!target) return errResult('当前没有活跃的 Colab 实例');
+              await colabEngine.callComfyHttpOnRuntime(target, 'POST', '/free', {
+                unload_models: true,
+                free_memory: true,
+              });
+              const compute = await fetchComputeStructured(false);
+              return okResult('Freed Colab ComfyUI VRAM.', {
+                ok: true,
+                message: '已释放 Colab ComfyUI 显存',
+                compute,
+              });
+            }
+
+            case 'free_local_vram': {
+              const freed = await backendRegistry.freeLocalBackendVram(args.backendId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Local GPU VRAM freed.', {
+                ok: true,
+                message: freed.freed.length > 0 ? `已释放本地后端显存 (${freed.freed.join(', ')})` : '当前无在线的本地 ComfyUI 节点',
+                compute,
+              });
+            }
+
+            case 'activate_capsule': {
+              const targetId = args.templateId || String(args.payload?.templateId || activeColdStartTemplateId);
+              const { capsule } = await studioWorkspace.activateColdStartCapsule(targetId);
+              const compute = await fetchComputeStructured(false);
+              const msg = capsule
+                ? `已激活「${capsule.templateName}」冷启动胶囊 (${capsule.models.length} 项权重 · ${capsule.weightGb} GB)`
+                : `已激活冷启动胶囊: ${targetId}`;
+              return okResult(msg, { ok: true, message: msg, compute });
+            }
+          }
+        }
+
+        // Demo or Studio API Adapter mode
         if (args.action === 'free_local_vram') {
           const res = await callStudio('POST', '/api/personal/workspace/studio/compute/vram-free', OP_SAVE, {});
           if (res.status >= 400) {
@@ -1085,7 +1606,7 @@ export function registerStudioTools(server: McpServer): void {
           });
         }
 
-        if (args.action === 'activate_capsule' && getTransportMode() !== 'demo') {
+        if (args.action === 'activate_capsule' && mode !== 'demo') {
           const targetId = args.templateId || String((args.payload as Record<string, unknown> | undefined)?.templateId || activeColdStartTemplateId);
           activeColdStartTemplateId = targetId;
           const compute = await fetchComputeStructured(false);
@@ -1139,6 +1660,140 @@ export function registerStudioTools(server: McpServer): void {
     },
   );
 
+  // 5b. App-Only: Pluggable Backend Registry CRUD & Test Probe
+  registerAppTool(
+    server,
+    'app_studio_backends',
+    {
+      title: 'Studio Pluggable Backends Registry',
+      description: 'Manage pluggable local ComfyUI nodes, optional Studio API adapters, and global compute routing policy.',
+      inputSchema: {
+        action: z.enum(['list', 'upsert', 'remove', 'toggle', 'test', 'set_routing']).optional(),
+        id: z.string().optional(),
+        name: z.string().optional(),
+        kind: z.enum(['colab-cloud', 'comfyui-node', 'studio-api']).optional(),
+        enabled: z.boolean().optional(),
+        routingPolicy: z
+          .enum(['colab_primary', 'colab_only', 'local_first', 'pinned_backend', 'dry_run'])
+          .optional(),
+        pinnedBackendId: z.string().nullable().optional(),
+        baseUrl: z.string().optional(),
+        apiKey: z.string().optional(),
+        sshTunnelTarget: z.string().optional(),
+        sshTunnelPort: z.number().int().optional(),
+        transport: z.enum(['ssh', 'http']).optional(),
+        sshTarget: z.string().optional(),
+        remoteNode: z.string().optional(),
+        remoteAgentCli: z.string().optional(),
+        caBundle: z.string().optional(),
+        webBaseUrl: z.string().optional(),
+        autoRaceOnDemand: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const action = args.action ?? 'list';
+
+        if (action === 'set_routing') {
+          await backendRegistry.setRouting({
+            routingPolicy: args.routingPolicy as GlobalRoutingPolicy | undefined,
+            pinnedBackendId: args.pinnedBackendId,
+          });
+        } else if (action === 'upsert') {
+          const kind = args.kind ?? 'comfyui-node';
+          if (kind === 'colab-cloud') {
+            await backendRegistry.upsertBackend({
+              id: 'colab-cloud',
+              kind: 'colab-cloud',
+              name: args.name,
+              enabled: args.enabled,
+              autoRaceOnDemand: args.autoRaceOnDemand,
+            });
+          } else if (kind === 'comfyui-node') {
+            if (!args.baseUrl && !args.sshTunnelTarget) {
+              return errResult('ComfyUI 节点需提供 baseUrl（如 http://127.0.0.1:8188）或 sshTunnelTarget');
+            }
+            await backendRegistry.upsertBackend({
+              id: args.id,
+              name: args.name || 'Local ComfyUI',
+              kind: 'comfyui-node',
+              enabled: args.enabled,
+              baseUrl: args.baseUrl || 'http://127.0.0.1:8188',
+              apiKey: args.apiKey,
+              sshTunnelTarget: args.sshTunnelTarget,
+              sshTunnelPort: args.sshTunnelPort,
+            });
+          } else {
+            const transport = args.transport ?? (args.sshTarget ? 'ssh' : 'http');
+            await backendRegistry.upsertBackend({
+              id: args.id,
+              name: args.name || 'Studio Server Adapter',
+              kind: 'studio-api',
+              enabled: args.enabled,
+              transport,
+              sshTarget: args.sshTarget,
+              remoteNode: args.remoteNode,
+              remoteAgentCli: args.remoteAgentCli,
+              baseUrl: args.baseUrl,
+              apiKey: args.apiKey,
+              caBundle: args.caBundle,
+              webBaseUrl: args.webBaseUrl,
+            });
+          }
+        } else if (action === 'remove') {
+          if (!args.id) return errResult('id is required for remove');
+          await backendRegistry.removeBackend(args.id);
+        } else if (action === 'toggle') {
+          if (!args.id) return errResult('id is required for toggle');
+          await backendRegistry.toggleBackend(args.id, args.enabled ?? true);
+        } else if (action === 'test') {
+          const reg = await backendRegistry.getState();
+          const target = args.id ? reg.backends.find((b) => b.id === args.id) : undefined;
+          if (!target) return errResult(`未找到后端: ${String(args.id)}`);
+          if (target.kind === 'comfyui-node') {
+            const telemetry = await probeComfyNode(target as ComfyNodeBackendConfig);
+            return okResult(telemetry.online ? 'ComfyUI probe ok' : 'ComfyUI probe failed', {
+              ok: telemetry.online,
+              message: telemetry.online
+                ? `连接成功: ${telemetry.name} (${telemetry.vramFreeGb}/${telemetry.vramTotalGb} GB 可用, ${telemetry.comfyStatus})`
+                : `连接失败: ${telemetry.error || 'offline'}`,
+              telemetry,
+            });
+          }
+          if (target.kind === 'studio-api') {
+            const res = await callStudioAdapter(target, 'GET', '/api/personal/workspace/studio/overview', OP_READ, undefined, 10_000);
+            const ok = res.status >= 200 && res.status < 400;
+            return okResult(ok ? 'Studio API probe ok' : 'Studio API probe failed', {
+              ok,
+              message: ok ? `Studio API (${target.name}) 连通正常 (HTTP ${res.status})` : `Studio API 返回 HTTP ${res.status}`,
+            });
+          }
+          const snap = await colabEngine.getDashboardSnapshot(true);
+          return okResult('Colab pool checked.', {
+            ok: true,
+            message: `Colab 池就绪: ${snap.accounts.length} 个账号 · ${snap.runtimes.length} 张在线 GPU`,
+          });
+        }
+
+        const [reg, probe, connection] = await Promise.all([
+          backendRegistry.getState(),
+          backendRegistry.probeLocalBackends(),
+          getConnectionInfo(),
+        ]);
+        return okResult('Backends loaded.', {
+          routingPolicy: reg.routingPolicy,
+          pinnedBackendId: reg.pinnedBackendId,
+          backends: reg.backends.map(sanitizeBackendView),
+          localBackends: probe.perBackend,
+          connection,
+        });
+      } catch (err) {
+        return errResult((err as Error).message);
+      }
+    },
+  );
+
   // 6. App-Only: Requests & Tasks
   registerAppTool(
     server,
@@ -1160,13 +1815,29 @@ export function registerStudioTools(server: McpServer): void {
     async (args) => {
       const action = args.action ?? 'list';
       try {
+        const mode = await isProxiedMode();
+        if (mode === 'standalone') {
+          if (action === 'get') {
+            if (!args.id) return errResult('id is required');
+            const item = await studioWorkspace.getRequest(args.id);
+            if (!item) return errResult(`Request not found: ${args.id}`);
+            return okResult(`Loaded ${args.id}.`, { request: item });
+          }
+          if (action === 'cancel') {
+            if (!args.id) return errResult('id is required');
+            await studioWorkspace.cancelRequest(args.id);
+          }
+          const list = await studioWorkspace.listRequests(args);
+          return okResult('Requests loaded.', list);
+        }
+
         if (action === 'get') {
           if (!args.id) return errResult('id is required for action="get"');
           const endpoint =
             args.kind === 'task'
               ? `/api/personal/workspace/tasks/${encodeURIComponent(args.id)}`
               : `/api/personal/workspace/studio/requests/${encodeURIComponent(args.id)}`;
-          const res = await callStudio('GET', endpoint, OP_READ);
+          const res = await callStudio('GET', endpoint, OP_TASK_READ);
           if (res.status >= 400) return errResult(`Failed to get ${args.id} (${res.status})`, asRecord(res.body));
           return okResult(`Loaded ${args.id}.`, asRecord(res.body));
         }
@@ -1238,6 +1909,46 @@ export function registerStudioTools(server: McpServer): void {
       };
 
       try {
+        const mode = await isProxiedMode();
+        if (mode === 'standalone') {
+          switch (action) {
+            case 'list':
+              return okResult('Assets & RefPacks loaded.', await studioWorkspace.listAssetsData({ kind: args.kind, search: args.search }));
+            case 'upload': {
+              const asset = await studioWorkspace.uploadAsset(payload as { name?: string; kind?: string; tags?: string[] });
+              return okResult('Asset created.', { asset, ...(await studioWorkspace.listAssetsData()) });
+            }
+            case 'update': {
+              if (!args.id) return errResult('id is required');
+              const asset = await studioWorkspace.updateAsset(args.id, { name: args.name, tags: args.tags });
+              return okResult('Asset updated.', { asset, ...(await studioWorkspace.listAssetsData()) });
+            }
+            case 'delete': {
+              if (!args.id) return errResult('id is required');
+              await studioWorkspace.deleteAsset(args.id);
+              return okResult('Asset deleted.', await studioWorkspace.listAssetsData());
+            }
+            case 'scan_loras': {
+              await studioWorkspace.scanOrUpdateLoras({
+                scanDir: typeof payload.scanDir === 'string' ? payload.scanDir : undefined,
+              });
+              return okResult('LoRA scan completed.', await studioWorkspace.listAssetsData());
+            }
+            case 'refpacks_action': {
+              const res = await studioWorkspace.manageRefPacks({
+                ...payload,
+                ...(args.id ? { id: args.id } : {}),
+                action: args.refpackAction ?? args.op ?? payload.action ?? 'create',
+              });
+              return okResult('RefPack updated.', { ...res, ...(await studioWorkspace.listAssetsData()) });
+            }
+            case 'cache_cleanup': {
+              await studioWorkspace.cleanupCache();
+              return okResult('Storage cache cleaned.', await studioWorkspace.listAssetsData());
+            }
+          }
+        }
+
         switch (action) {
           case 'list': {
             const data = await fetchAssetsStructured({ kind: args.kind, search: args.search });
@@ -1266,11 +1977,15 @@ export function registerStudioTools(server: McpServer): void {
 
           case 'delete': {
             if (!args.id) return errResult('id is required for action="delete"');
-            const res = await callStudio(
-              'DELETE',
-              `/api/personal/workspace/assets/${encodeURIComponent(args.id)}`,
-              OP_SAVE,
-            );
+            const res =
+              mode === 'demo'
+                ? await callStudio('DELETE', `/api/personal/workspace/assets/${encodeURIComponent(args.id)}`, OP_SAVE)
+                : await callStudio(
+                    'POST',
+                    `/api/personal/workspace/assets/${encodeURIComponent(args.id)}/delete`,
+                    OP_SAVE,
+                    {},
+                  );
             if (res.status >= 400) return errResult(`Asset delete failed (${res.status})`, asRecord(res.body));
             const data = await fetchAssetsStructured();
             return okResult(`Asset ${args.id} deleted.`, { ...asRecord(res.body), ...data });
@@ -1290,19 +2005,44 @@ export function registerStudioTools(server: McpServer): void {
               action: args.refpackAction ?? args.op ?? payload.action ?? 'create',
             };
             const isInspect = body.action === 'inspect';
-            const res = await callStudio(
-              'POST',
-              isInspect ? '/api/personal/workspace/studio/refpacks/inspect' : '/api/personal/workspace/studio/refpacks',
-              isInspect ? OP_PREVIEW : OP_SAVE,
-              body,
-            );
+            let refpackPath = isInspect ? '/api/personal/workspace/studio/refpacks/inspect' : '/api/personal/workspace/studio/refpacks';
+            let refpackOp = isInspect ? OP_PREVIEW : OP_SAVE;
+            if (mode !== 'demo' && !isInspect) {
+              const liveRoutes: Record<string, { path: string; op: string }> = {
+                encode: { path: '/api/personal/workspace/studio/refpacks/encode', op: OP_SAVE },
+                import_refmod: { path: '/api/personal/workspace/studio/refpacks/import-refmod', op: OP_SAVE },
+                delete: { path: '/api/personal/workspace/studio/refpacks/delete', op: OP_SAVE },
+                delete_pack: { path: '/api/personal/workspace/studio/refpacks/delete', op: OP_SAVE },
+                save_scene: { path: '/api/personal/workspace/studio/refpacks/scenes', op: OP_SAVE },
+                delete_scene: { path: '/api/personal/workspace/studio/refpacks/scenes/delete', op: OP_SAVE },
+                generate: { path: '/api/personal/workspace/studio/refpacks/generate', op: OP_SIMULATE },
+                profile: { path: '/api/personal/workspace/studio/refpacks/profile', op: OP_SAVE },
+                review: { path: '/api/personal/workspace/studio/refpacks/review', op: OP_SAVE },
+              };
+              const liveRoute = liveRoutes[String(body.action)];
+              if (!liveRoute) {
+                return errResult(
+                  `Unsupported RefPacks action "${String(body.action)}" for the live backend (supported: inspect, ${Object.keys(liveRoutes).join(', ')}).`,
+                );
+              }
+              refpackPath = liveRoute.path;
+              refpackOp = liveRoute.op;
+            }
+            const res = await callStudio('POST', refpackPath, refpackOp, body, { timeoutMs: JOB_TIMEOUT_MS });
             if (res.status >= 400) return errResult(`RefPacks action failed (${res.status})`, asRecord(res.body));
             const data = await fetchAssetsStructured();
             return okResult('RefPack updated.', { ...asRecord(res.body), ...data });
           }
 
           case 'cache_cleanup': {
-            const res = await callStudio('POST', '/api/personal/workspace/studio/storage/cleanup', OP_SAVE, payload);
+            const res = await callStudio(
+              'POST',
+              mode === 'demo'
+                ? '/api/personal/workspace/studio/storage/cleanup'
+                : '/api/personal/workspace/studio/storage/cache/cleanup',
+              OP_SAVE,
+              payload,
+            );
             if (res.status >= 400) return errResult(`Cache cleanup failed (${res.status})`, asRecord(res.body));
             const data = await fetchAssetsStructured();
             return okResult('Storage cache cleaned.', { ...asRecord(res.body), ...data });
@@ -1325,6 +2065,7 @@ export function registerStudioTools(server: McpServer): void {
         action: z
           .enum([
             'list',
+            'create_project',
             'film_generate_clip',
             'film_edit_timeline',
             'film_upscale',
@@ -1335,6 +2076,7 @@ export function registerStudioTools(server: McpServer): void {
           ])
           .optional(),
         projectId: z.string().optional(),
+        title: z.string().optional(),
         shotId: z.string().optional(),
         noteId: z.string().optional(),
         op: z.string().optional(),
@@ -1343,6 +2085,7 @@ export function registerStudioTools(server: McpServer): void {
         author: z.string().optional(),
         status: z.string().optional(),
         durationSec: z.number().optional(),
+        backendId: z.string().optional(),
         payload: z.record(z.unknown()).optional(),
       },
       _meta: APP_ONLY_META,
@@ -1363,12 +2106,101 @@ export function registerStudioTools(server: McpServer): void {
       };
 
       try {
+        const mode = await isProxiedMode();
+        if (mode === 'standalone') {
+          switch (action) {
+            case 'list':
+              return okResult('Timeline loaded.', await studioWorkspace.getTimelineData(args.projectId));
+            case 'create_project': {
+              const id = args.projectId || args.title || 'project_new';
+              await studioWorkspace.createOrDeleteObvpmProject({
+                action: 'create',
+                projectId: id,
+                title: args.title || id,
+              });
+              return okResult('Project created.', await studioWorkspace.getTimelineData(id));
+            }
+            case 'film_supervision_mutate':
+              return okResult('Supervision updated.', await studioWorkspace.mutateSupervision(payload));
+            case 'film_generate_clip':
+              return okResult(
+                'Clip job submitted.',
+                await studioWorkspace.generateFilmClip({
+                  projectId: args.projectId,
+                  shotId: args.shotId,
+                  mode: (payload.mode as 'new' | 'extend' | 'prepend' | 'bridge' | 'loop') || 'new',
+                  prompt: String(payload.prompt || 'Cinematic OBVPM shot'),
+                  durationSec: args.durationSec,
+                  backendId: args.backendId,
+                  wait: false,
+                }),
+              );
+            case 'film_upscale':
+              return okResult(
+                '2K upscale submitted.',
+                await studioWorkspace.upscaleFilm({
+                  projectId: args.projectId,
+                  shotId: args.shotId,
+                  backendId: args.backendId,
+                  keepWarm: true,
+                  wait: false,
+                }),
+              );
+            case 'film_render':
+              return okResult(
+                'Final cut rendered.',
+                await studioWorkspace.renderFinalFilm({ projectId: args.projectId }),
+              );
+            case 'film_edit_timeline':
+            case 'obvpm_mutate':
+              return okResult('Timeline mutated.', await studioWorkspace.mutateObvpmTimeline(payload));
+            case 'obvpm_produce':
+              return okResult('OBVPM production submitted.', await studioWorkspace.produceObvpm(payload));
+          }
+        }
+
         if (action === 'list') {
           const data = await fetchTimelineStructured(args.projectId);
           return okResult('Timeline loaded.', data);
         }
 
-        const proj = args.projectId || 'proj-neon-noir';
+        const proj = args.projectId || (mode === 'demo' ? DEMO_PROJECT_ID : '');
+        if (!proj) {
+          return errResult(`projectId is required for timeline action "${action}"`);
+        }
+        payload.project = proj;
+        payload.projectId = proj;
+        if (
+          action === 'film_generate_clip' &&
+          mode !== 'demo' &&
+          typeof payload.prompt !== 'string' &&
+          typeof payload.mode !== 'string'
+        ) {
+          return errResult(
+            'film_generate_clip needs an explicit `mode` and `prompt` against the Studio API backend. Use studio_film_generate_clip / OBVPM AST retake for shot retakes.',
+          );
+        }
+        if (action === 'film_generate_clip' || action === 'film_upscale' || action === 'obvpm_produce') {
+          if (payload.wait === undefined) payload.wait = false;
+        }
+        if (action === 'film_upscale' && payload.keepWarm === undefined) payload.keepWarm = true;
+        if (action === 'film_supervision_mutate' && mode !== 'demo') {
+          const liveSupervisionActions = [
+            'set_workflow_mode',
+            'generate_style_audition',
+            'approve_demo_to_timeline',
+            'extend_next_segment',
+            'retake_current_segment',
+            'request_segment_revision',
+            'approve_current_segment',
+            'trigger_2k_upscale',
+          ];
+          if (typeof payload.action !== 'string' || !liveSupervisionActions.includes(payload.action)) {
+            return errResult(
+              `The Studio API Co-Director supervision endpoint is a gated state machine (${liveSupervisionActions.join(', ')}); switch to Standalone mode for free-form notes.`,
+            );
+          }
+        }
         const routeMap: Record<string, { path: string; op: string }> = {
           film_generate_clip: { path: '/api/personal/workspace/studio/film/generate-clip', op: OP_SIMULATE },
           film_edit_timeline: { path: '/api/personal/workspace/studio/film/edit-timeline', op: OP_SAVE },
@@ -1383,9 +2215,10 @@ export function registerStudioTools(server: McpServer): void {
         };
 
         const target = routeMap[action];
-        const res = await callStudio('POST', target.path, target.op, payload);
+        if (!target) return errResult(`Unsupported action "${action}"`);
+        const res = await callStudio('POST', target.path, target.op, payload, { timeoutMs: JOB_TIMEOUT_MS });
         if (res.status >= 400) return errResult(`Timeline action ${action} failed (${res.status})`, asRecord(res.body));
-        const data = await fetchTimelineStructured(args.projectId);
+        const data = await fetchTimelineStructured(proj);
         return okResult(`Timeline action "${action}" completed.`, { ...asRecord(res.body), ...data });
       } catch (err) {
         return errResult((err as Error).message);
@@ -1418,6 +2251,7 @@ export function registerStudioTools(server: McpServer): void {
         templateId: z.string().optional(),
         deploymentId: z.string().optional(),
         capsuleId: z.string().optional(),
+        backendId: z.string().optional(),
         name: z.string().optional(),
         params: z.record(z.unknown()).optional(),
         payload: z.record(z.unknown()).optional(),
@@ -1436,9 +2270,114 @@ export function registerStudioTools(server: McpServer): void {
         ...(args.capsuleId !== undefined ? { capsuleId: args.capsuleId } : {}),
         ...(args.name !== undefined ? { name: args.name } : {}),
         ...(args.policy !== undefined ? { policy: args.policy } : {}),
+        ...(toComputePolicy(args.policy) && (args.payload?.computePolicy ?? args.params?.computePolicy) === undefined
+          ? { computePolicy: toComputePolicy(args.policy) }
+          : {}),
       };
 
       try {
+        const mode = await isProxiedMode();
+        if (mode === 'standalone') {
+          switch (action) {
+            case 'list':
+              return okResult('Models & workflows loaded.', await studioWorkspace.getWorkflowsData());
+            case 'run_model': {
+              const modelId = args.id || args.modelId || (typeof payload.modelId === 'string' ? payload.modelId : '');
+              if (!modelId) return errResult('id or modelId is required for action="run_model"');
+              const { request } = await studioWorkspace.submitJob({
+                product: 'model_api',
+                modelId,
+                params: args.params ?? payload,
+                policy: args.policy,
+                backendId: args.backendId,
+                wait: false,
+              });
+              return okResult(`Model "${modelId}" submitted (${request.id}).`, {
+                lastResult: { ok: true, request },
+                ...(await studioWorkspace.getWorkflowsData()),
+              });
+            }
+            case 'run_deployment': {
+              const depId = args.id || args.deploymentId;
+              if (!depId) return errResult('deploymentId is required');
+              const wf = await studioWorkspace.getWorkflowsData();
+              const dep = wf.deployments.find((d) => d.id === depId || d.slug === depId);
+              if (!dep) return errResult(`Deployment not found: ${depId}`);
+              const { request } = await studioWorkspace.submitJob({
+                product: 'serverless_workflow',
+                modelId: dep.modelId,
+                templateId: dep.modelId.startsWith('tpl_') ? dep.modelId : undefined,
+                params: args.params ?? payload,
+                policy: dep.computePolicy,
+                backendId: args.backendId,
+                wait: false,
+              });
+              return okResult(`Deployment "${depId}" invoked (${request.id}).`, {
+                lastResult: { ok: true, request },
+                ...(await studioWorkspace.getWorkflowsData()),
+              });
+            }
+            case 'submit_task': {
+              const tplId = args.id || args.templateId;
+              if (!tplId) return errResult('templateId is required');
+              const { request } = await studioWorkspace.submitJob({
+                product: 'workflow_template',
+                templateId: tplId,
+                params: args.params ?? payload,
+                policy: args.policy,
+                backendId: args.backendId,
+                wait: false,
+              });
+              return okResult(`Workflow "${tplId}" submitted (${request.id}).`, {
+                lastResult: { ok: true, request },
+                ...(await studioWorkspace.getWorkflowsData()),
+              });
+            }
+            case 'create_deployment': {
+              const dep = await studioWorkspace.createDeployment({
+                name: args.name || 'Custom Endpoint',
+                modelId: args.modelId || 'workflow/hybrid-selflift-2x',
+              });
+              return okResult('Deployment created.', {
+                lastResult: { ok: true, deployment: dep },
+                ...(await studioWorkspace.getWorkflowsData()),
+              });
+            }
+            case 'delete_deployment': {
+              const depId = args.id || args.deploymentId;
+              if (!depId) return errResult('deploymentId is required');
+              await studioWorkspace.deleteDeployment(depId);
+              return okResult(`Deployment "${depId}" deleted.`, await studioWorkspace.getWorkflowsData());
+            }
+            case 'invoke_capsule': {
+              const capId = args.id || args.capsuleId;
+              if (!capId) return errResult('capsuleId is required');
+              const wf = await studioWorkspace.getWorkflowsData();
+              const cap = wf.capsules.find((c) => c.id === capId);
+              if (!cap) return errResult(`Capsule not found: ${capId}`);
+              const { request } = await studioWorkspace.submitJob({
+                product: 'capsule',
+                modelId: cap.backingTarget,
+                params: { ...cap.defaults, ...(args.params ?? {}) },
+                backendId: args.backendId,
+                wait: false,
+              });
+              return okResult(`Capsule "${capId}" executed.`, {
+                lastResult: { ok: true, request },
+                ...(await studioWorkspace.getWorkflowsData()),
+              });
+            }
+            case 'activate_capsule': {
+              const tplId = args.templateId || args.id || activeColdStartTemplateId;
+              const { capsule } = await studioWorkspace.activateColdStartCapsule(tplId);
+              return okResult(
+                capsule ? `Activated "${capsule.templateName}".` : `Activated "${tplId}".`,
+                await studioWorkspace.getWorkflowsData(),
+              );
+            }
+          }
+        }
+
         switch (action) {
           case 'list': {
             const data = await fetchWorkflowsStructured();
@@ -1446,12 +2385,13 @@ export function registerStudioTools(server: McpServer): void {
           }
 
           case 'run_model': {
-            const modelId = args.id || args.modelId || String(payload.modelId || 'workflow/hybrid-selflift-2x');
+            const modelId = args.id || args.modelId || (typeof payload.modelId === 'string' ? payload.modelId : '');
+            if (!modelId) return errResult('id or modelId is required for action="run_model"');
             const endpoint =
-              getTransportMode() === 'demo'
+              mode === 'demo'
                 ? `/api/personal/workspace/studio/models/${encodeURIComponent(modelId)}/run`
-                : `/api/personal/workspace/studio/models/${encodeURIComponent(modelId)}/infer`;
-            const res = await callStudio('POST', endpoint, OP_SIMULATE, payload);
+                : `/api/personal/workspace/studio/models/${encodeModelIdPath(modelId)}/infer`;
+            const res = await callStudio('POST', endpoint, OP_SIMULATE, payload, { timeoutMs: JOB_TIMEOUT_MS });
             if (res.status >= 400) return errResult(`Model run failed (${res.status})`, asRecord(res.body));
             const data = await fetchWorkflowsStructured();
             return okResult(`Model "${modelId}" submitted.`, { lastResult: res.body, ...data });
@@ -1461,10 +2401,10 @@ export function registerStudioTools(server: McpServer): void {
             const depId = args.id || args.deploymentId;
             if (!depId) return errResult('id or deploymentId is required for action="run_deployment"');
             const endpoint =
-              getTransportMode() === 'demo'
+              mode === 'demo'
                 ? `/api/personal/workspace/studio/deployments/${encodeURIComponent(depId)}/run`
                 : `/api/personal/workspace/studio/deployments/${encodeURIComponent(depId)}/inference`;
-            const res = await callStudio('POST', endpoint, OP_SIMULATE, payload);
+            const res = await callStudio('POST', endpoint, OP_SIMULATE, payload, { timeoutMs: JOB_TIMEOUT_MS });
             if (res.status >= 400) return errResult(`Deployment run failed (${res.status})`, asRecord(res.body));
             const data = await fetchWorkflowsStructured();
             return okResult(`Deployment "${depId}" invoked.`, { lastResult: res.body, ...data });
@@ -1472,10 +2412,15 @@ export function registerStudioTools(server: McpServer): void {
 
           case 'submit_task': {
             const wfOrTplId = args.id || args.templateId;
-            const endpoint = wfOrTplId
-              ? `/api/personal/workspace/studio/workflows/${encodeURIComponent(wfOrTplId)}/run`
-              : '/api/personal/workspace/tasks';
-            const res = await callStudio('POST', endpoint, OP_SIMULATE, payload);
+            const isDemo = mode === 'demo';
+            if (!isDemo && !wfOrTplId) return errResult('templateId is required for action="submit_task"');
+            const endpoint = isDemo
+              ? wfOrTplId
+                ? `/api/personal/workspace/studio/workflows/${encodeURIComponent(wfOrTplId)}/run`
+                : '/api/personal/workspace/tasks'
+              : `/api/personal/workspace/templates/${encodeURIComponent(wfOrTplId!)}/invoke`;
+            const taskPayload = isDemo ? payload : { ...payload, mode: payload.mode ?? args.policy ?? 'dry_run' };
+            const res = await callStudio('POST', endpoint, OP_SIMULATE, taskPayload, { timeoutMs: JOB_TIMEOUT_MS });
             if (res.status >= 400) return errResult(`Task submission failed (${res.status})`, asRecord(res.body));
             const data = await fetchWorkflowsStructured();
             return okResult('Task submitted.', { lastResult: res.body, ...data });
@@ -1494,7 +2439,7 @@ export function registerStudioTools(server: McpServer): void {
             const res = await callStudio(
               'DELETE',
               `/api/personal/workspace/studio/deployments/${encodeURIComponent(depId)}`,
-              OP_SAVE,
+              mode === 'demo' ? OP_SAVE : OP_SIMULATE,
             );
             if (res.status >= 400) return errResult(`Delete deployment failed (${res.status})`, asRecord(res.body));
             const data = await fetchWorkflowsStructured();
@@ -1504,12 +2449,24 @@ export function registerStudioTools(server: McpServer): void {
           case 'invoke_capsule': {
             const capId = args.id || args.capsuleId;
             if (!capId) return errResult('id or capsuleId is required for action="invoke_capsule"');
-            const res = await callStudio(
-              'POST',
-              `/api/personal/workspace/studio/capsules/${encodeURIComponent(capId)}/invoke`,
-              OP_SIMULATE,
-              payload,
-            );
+            const capInputs = { ...payload };
+            delete capInputs.capsuleId;
+            const res =
+              mode === 'demo'
+                ? await callStudio(
+                    'POST',
+                    `/api/personal/workspace/studio/capsules/${encodeURIComponent(capId)}/invoke`,
+                    OP_SIMULATE,
+                    payload,
+                    { timeoutMs: JOB_TIMEOUT_MS },
+                  )
+                : await callStudio(
+                    'POST',
+                    '/api/personal/workspace/studio/capsules',
+                    OP_SIMULATE,
+                    { capsule: capId, inputs: capInputs },
+                    { timeoutMs: JOB_TIMEOUT_MS },
+                  );
             if (res.status >= 400) return errResult(`Capsule invoke failed (${res.status})`, asRecord(res.body));
             const data = await fetchWorkflowsStructured();
             return okResult(`Capsule "${capId}" executed.`, { lastResult: res.body, ...data });
@@ -1518,7 +2475,7 @@ export function registerStudioTools(server: McpServer): void {
           case 'activate_capsule': {
             const templateId = args.templateId || args.id || String(payload.templateId || activeColdStartTemplateId);
             activeColdStartTemplateId = templateId;
-            if (getTransportMode() === 'demo') {
+            if (mode === 'demo') {
               await callStudio('POST', '/api/personal/workspace/studio/compute/colab', OP_SAVE, {
                 action: 'activate_capsule',
                 templateId,
@@ -1596,13 +2553,16 @@ export function registerStudioTools(server: McpServer): void {
                 defaultTab: args.defaultTab,
               })
             : await loadSettings();
-        const connection = await getConnectionInfo();
+        const [connection, reg] = await Promise.all([getConnectionInfo(), backendRegistry.getState()]);
         return okResult(`Settings ${action === 'save' ? 'saved' : 'loaded'}.`, {
           webBaseUrl: settings.webBaseUrl,
           autoRefreshSec: settings.autoRefreshSec,
           defaultTab: settings.defaultTab,
           connectionMode: connection.mode,
           connection,
+          routingPolicy: reg.routingPolicy,
+          pinnedBackendId: reg.pinnedBackendId,
+          backends: reg.backends.map(sanitizeBackendView),
         });
       } catch (err) {
         return errResult((err as Error).message);

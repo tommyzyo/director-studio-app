@@ -722,6 +722,17 @@ export async function runDemoTool<T = unknown>(
       return { dataUrl: preview, mimeType: 'image/svg+xml', bytes: preview.length } as T;
     }
 
+    case 'app_studio_backends': {
+      return {
+        ok: true,
+        routingPolicy: 'colab_primary',
+        pinnedBackendId: null,
+        backends: [
+          { id: 'colab-cloud', name: 'Google Colab Cloud GPU', kind: 'colab-cloud', enabled: true },
+        ],
+      } as T;
+    }
+
     case 'app_studio_settings': {
       const action = String(args.action ?? 'get');
       if (action === 'save') {

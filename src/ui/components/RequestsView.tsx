@@ -7,7 +7,7 @@ interface RequestsViewProps {
   data: RequestsData | null;
   capabilities: HostCapabilities;
   focusId?: string;
-  onCancel: (id: string) => Promise<void>;
+  onCancel: (id: string, kind?: 'request' | 'task') => Promise<void>;
   onSendAgentMessage: (text: string) => Promise<void>;
   onUpdateAgentContext: (text: string) => Promise<void>;
 }
@@ -138,7 +138,7 @@ export function RequestsView({
                         <button
                           type="button"
                           className="ds-btn ds-btn-danger"
-                          onClick={() => onCancel(req.id)}
+                          onClick={() => onCancel(req.id, 'request')}
                         >
                           <XCircle size={13} aria-hidden="true" />
                           <span>{t('取消', 'Cancel')}</span>
@@ -213,7 +213,7 @@ export function RequestsView({
                   <span className="ds-muted ds-mono" style={{ fontSize: 11 }}>{task.id} · {task.kind}</span>
                 </div>
                 {(task.status === 'queued' || task.status === 'running') && (
-                  <button type="button" className="ds-btn ds-btn-danger" onClick={() => onCancel(task.id)}>
+                  <button type="button" className="ds-btn ds-btn-danger" onClick={() => onCancel(task.id, 'task')}>
                     {t('取消', 'Cancel')}
                   </button>
                 )}

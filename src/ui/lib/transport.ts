@@ -417,11 +417,13 @@ class StudioTransportClient {
 
       case 'app_studio_assets': {
         if (args.action === 'delete' && args.id) {
-          await this.liveFetch(`/api/studio/v1/assets/${encodeURIComponent(String(args.id))}`, {
-            method: 'DELETE',
-          }).catch(() => {});
+          // Mutations must surface failures (no silent catch), otherwise the UI shows a success toast.
+          await this.liveFetch(`/api/studio/v1/assets/${encodeURIComponent(String(args.id))}/delete`, {
+            method: 'POST',
+            body: {},
+          });
         } else if (args.action === 'scan_loras') {
-          await this.liveFetch('/api/studio/v1/lora-assets/scan', { method: 'POST', body: {} }).catch(() => {});
+          await this.liveFetch('/api/studio/v1/lora-assets/scan', { method: 'POST', body: {} });
         }
         const [assetsRes, refRes, loraRes, storRes] = await Promise.all([
           this.liveFetch<Record<string, unknown>>('/api/studio/v1/assets').catch(
@@ -451,14 +453,13 @@ class StudioTransportClient {
       }
 
       case 'app_studio_timeline': {
-        if (args.action === 'film_supervision_mutate') {
-          await this.liveFetch('/api/studio/v1/film/supervision', { method: 'POST', body: args }).catch(() => {});
-        } else if (args.action === 'film_generate_clip') {
-          await this.liveFetch('/api/studio/v1/film/generate-clip', { method: 'POST', body: args }).catch(() => {});
-        } else if (args.action === 'film_upscale') {
-          await this.liveFetch('/api/studio/v1/film/upscale', { method: 'POST', body: args }).catch(() => {});
-        } else if (args.action === 'film_render') {
-          await this.liveFetch('/api/studio/v1/film/render', { method: 'POST', body: args }).catch(() => {});
+        if (args.action && args.action !== 'list') {
+          // These GPU/timeline mutations need the server-side contract (project routing, async submit,
+          // supervision state machine) implemented in the MCP server; posting the raw UI args here would
+          // run them against the backend's default project.
+          throw new Error(
+            'Timeline actions are not supported in standalone live mode; use the Antigravity Director Studio panel or the Studio web UI.',
+          );
         }
         const [obvpmRes, filmRes, vlogRes] = await Promise.all([
           this.liveFetch<Record<string, unknown>>('/api/studio/v1/obvpm/overview').catch(
@@ -466,7 +467,7 @@ class StudioTransportClient {
           ),
           this.liveFetch<Record<string, unknown>>('/api/studio/v1/film/state', {
             method: 'POST',
-            body: { projectId: args.projectId },
+            body: args.projectId ? { project: args.projectId, projectId: args.projectId } : {},
           }).catch(() => ({} as Record<string, unknown>)),
           this.liveFetch<Record<string, unknown>>('/api/studio/v1/vlog/overview').catch(
             () => ({} as Record<string, unknown>),
@@ -484,11 +485,14 @@ class StudioTransportClient {
 
       case 'app_studio_workflows': {
         if (args.action === 'run_model') {
-          await this.liveFetch('/api/studio/v1/models/run', { method: 'POST', body: args });
+          const modelId = String(args.modelId ?? args.id ?? '');
+          if (!modelId) throw new Error('modelId is required');
+          const modelPath = modelId.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+          await this.liveFetch(`/api/studio/v1/models/${modelPath}/infer`, { method: 'POST', body: args });
         } else if (args.action === 'submit_task') {
           await this.liveFetch('/api/studio/v1/tasks', { method: 'POST', body: args });
         } else if (args.action === 'run_deployment' && args.deploymentId) {
-          await this.liveFetch(`/api/studio/v1/deployments/${encodeURIComponent(String(args.deploymentId))}/infer`, {
+          await this.liveFetch(`/api/studio/v1/deployments/${encodeURIComponent(String(args.deploymentId))}/inference`, {
             method: 'POST',
             body: args,
           });
@@ -512,7 +516,12 @@ class StudioTransportClient {
           ),
         ]);
         return {
-          models: (modelsRes.models ?? modelsRes.items ?? []) as WorkflowsData['models'],
+          models: ((modelsRes.models ?? modelsRes.items ?? []) as Array<Record<string, unknown>>).map((m) => ({
+            ...m,
+            id: String(m.modelId ?? m.id ?? ''),
+            name: String(m.name ?? m.modelId ?? m.id ?? 'Model'),
+            tags: Array.isArray(m.tags) ? m.tags : [],
+          })) as unknown as WorkflowsData['models'],
           templates: (tplRes.templates ?? tplRes.items ?? []) as WorkflowsData['templates'],
           deployments: (depRes.deployments ?? depRes.items ?? []) as WorkflowsData['deployments'],
           capsules: (capRes.capsules ?? capRes.items ?? []) as WorkflowsData['capsules'],

@@ -329,7 +329,7 @@ export function AssetsRefPacksView({
                   <div className="ds-row">
                     <strong>{lora.name}</strong>
                     {lora.baseModel && <span className="ds-badge" data-tone="info">{lora.baseModel}</span>}
-                    {lora.sizeMb && <span className="ds-badge">{lora.sizeMb} MB</span>}
+                    {!!lora.sizeMb && <span className="ds-badge">{lora.sizeMb} MB</span>}
                   </div>
                   <span className="ds-mono ds-muted" style={{ fontSize: 11.5 }}>{lora.filename}</span>
                   {lora.triggerWords && lora.triggerWords.length > 0 && (
