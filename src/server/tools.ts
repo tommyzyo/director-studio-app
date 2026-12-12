@@ -2498,26 +2498,38 @@ export function registerStudioTools(server: McpServer): void {
     },
   );
 
-  // 10. App-Only: Media Preview Proxy (<= 1.5 MiB data URL)
+  // 10. App-Only: Media Preview Proxy (<= 64 KB inline or chunked HD under Antigravity 100 KB cap)
   registerAppTool(
     server,
     'app_studio_media_preview',
     {
       title: 'Studio Media Preview',
-      description: 'Fetch a small image thumbnail (<= 1.5 MiB) via the server bridge and return a safe data URL.',
+      description: 'Fetch a CSP-safe image thumbnail or chunked 1440p HD preview via the server bridge.',
       inputSchema: {
         urlOrPath: z.string().min(1),
+        hd: z.boolean().optional(),
+        chunkIndex: z.number().int().min(0).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const preview = await fetchMediaPreviewDataUrl(args.urlOrPath);
+        const preview = await fetchMediaPreviewDataUrl(args.urlOrPath, {
+          hd: args.hd,
+          chunkIndex: args.chunkIndex,
+        });
         if (preview.error) {
           return errResult(preview.error, { error: preview.error });
         }
         return okResult('Media preview loaded.', {
-          dataUrl: preview.dataUrl,
+          ...(preview.dataUrl ? { dataUrl: preview.dataUrl } : {}),
+          ...(preview.chunkBase64 !== undefined
+            ? {
+                chunkBase64: preview.chunkBase64,
+                chunkIndex: preview.chunkIndex,
+                totalChunks: preview.totalChunks,
+              }
+            : {}),
           mimeType: preview.mimeType,
           bytes: preview.bytes,
         });

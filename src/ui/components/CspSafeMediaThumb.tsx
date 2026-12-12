@@ -1,38 +1,89 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
-import { Eye, Image as ImageIcon, Loader2, Video } from 'lucide-react';
+import { ExternalLink, Eye, Image as ImageIcon, Loader2, Video } from 'lucide-react';
 import { transport } from '../lib/transport';
 import { useI18n } from '../lib/i18n';
 
 const previewDataUrlCache = new Map<string, string>();
-const inFlightPreviews = new Map<string, Promise<string | null>>();
+const hdBlobUrlCache = new Map<string, string>();
+const inFlightPreviews = new Map<string, Promise<{ url: string | null; error?: string }>>();
 
-export async function loadCspSafePreview(urlOrPath: string): Promise<string | null> {
+export async function loadCspSafePreview(urlOrPath: string): Promise<{ url: string | null; error?: string }> {
   const key = urlOrPath.trim();
-  if (!key) return null;
-  if (key.startsWith('data:image/')) return key;
+  if (!key) return { url: null };
+  if (key.startsWith('data:image/') || key.startsWith('blob:')) return { url: key };
 
   const cached = previewDataUrlCache.get(key);
-  if (cached) return cached;
+  if (cached) return { url: cached };
 
   const existing = inFlightPreviews.get(key);
   if (existing) return existing;
 
   const req = transport
-    .callTool<{ dataUrl?: string; error?: string }>('app_studio_media_preview', { urlOrPath: key })
+    .callTool<{ dataUrl?: string; error?: string; text?: string }>('app_studio_media_preview', { urlOrPath: key })
     .then((res) => {
       if (res?.dataUrl && res.dataUrl.startsWith('data:image/')) {
         previewDataUrlCache.set(key, res.dataUrl);
-        return res.dataUrl;
+        return { url: res.dataUrl };
       }
-      return null;
+      return { url: null, error: res?.error || res?.text || 'Preview unavailable' };
     })
-    .catch(() => null)
+    .catch((err: unknown) => ({
+      url: null,
+      error: err instanceof Error ? err.message : String(err),
+    }))
     .finally(() => {
       inFlightPreviews.delete(key);
     });
 
   inFlightPreviews.set(key, req);
   return req;
+}
+
+async function loadChunkedHdPreview(urlOrPath: string): Promise<string | null> {
+  const key = urlOrPath.trim();
+  if (!key || key.startsWith('data:image/')) return key || null;
+  const cached = hdBlobUrlCache.get(key);
+  if (cached) return cached;
+
+  try {
+    const first = await transport.callTool<{
+      dataUrl?: string;
+      chunkBase64?: string;
+      chunkIndex?: number;
+      totalChunks?: number;
+      mimeType?: string;
+    }>('app_studio_media_preview', { urlOrPath: key, hd: true, chunkIndex: 0 });
+
+    if (first?.dataUrl?.startsWith('data:image/')) {
+      return first.dataUrl;
+    }
+    if (typeof first?.chunkBase64 !== 'string' || typeof first?.totalChunks !== 'number') {
+      return null;
+    }
+
+    const parts: string[] = [first.chunkBase64];
+    for (let idx = 1; idx < first.totalChunks; idx += 1) {
+      const next = await transport.callTool<{ chunkBase64?: string }>('app_studio_media_preview', {
+        urlOrPath: key,
+        hd: true,
+        chunkIndex: idx,
+      });
+      if (typeof next?.chunkBase64 !== 'string') return null;
+      parts.push(next.chunkBase64);
+    }
+
+    const b64 = parts.join('');
+    const binary = window.atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: first.mimeType || 'image/jpeg' }));
+    hdBlobUrlCache.set(key, blobUrl);
+    return blobUrl;
+  } catch {
+    return null;
+  }
 }
 
 interface CspSafeMediaThumbProps {
@@ -63,38 +114,41 @@ export function CspSafeMediaThumb({
     if (cleanKey.startsWith('data:image/')) return cleanKey;
     return previewDataUrlCache.get(cleanKey) ?? null;
   });
+  const [hdUrl, setHdUrl] = useState<string | null>(() => (cleanKey ? hdBlobUrlCache.get(cleanKey) ?? null : null));
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [hdLoading, setHdLoading] = useState(false);
+  const [errorReason, setErrorReason] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     if (!cleanKey) {
       setDataUrl(null);
-      setFailed(false);
+      setHdUrl(null);
+      setErrorReason(null);
       return;
     }
     if (cleanKey.startsWith('data:image/')) {
       setDataUrl(cleanKey);
-      setFailed(false);
+      setErrorReason(null);
       return;
     }
     const hit = previewDataUrlCache.get(cleanKey);
     if (hit) {
       setDataUrl(hit);
-      setFailed(false);
+      setErrorReason(null);
       return;
     }
     if (!autoLoad) return;
 
     setLoading(true);
-    setFailed(false);
+    setErrorReason(null);
     void loadCspSafePreview(cleanKey).then((resolved) => {
       if (cancelled) return;
       setLoading(false);
-      if (resolved) {
-        setDataUrl(resolved);
+      if (resolved.url) {
+        setDataUrl(resolved.url);
       } else {
-        setFailed(true);
+        setErrorReason(resolved.error || 'Preview unavailable');
       }
     });
 
@@ -107,17 +161,24 @@ export function CspSafeMediaThumb({
     let resolved = dataUrl;
     if (!resolved && cleanKey) {
       setLoading(true);
-      resolved = await loadCspSafePreview(cleanKey);
+      const out = await loadCspSafePreview(cleanKey);
       setLoading(false);
-      if (resolved) {
-        setDataUrl(resolved);
-        setFailed(false);
+      if (out.url) {
+        resolved = out.url;
+        setDataUrl(out.url);
+        setErrorReason(null);
       } else {
-        setFailed(true);
+        setErrorReason(out.error || 'Preview unavailable');
       }
     }
     if (resolved && dialogRef.current && !dialogRef.current.open) {
       dialogRef.current.showModal();
+      if (!hdUrl && cleanKey.startsWith('/')) {
+        setHdLoading(true);
+        const hd = await loadChunkedHdPreview(cleanKey);
+        setHdLoading(false);
+        if (hd) setHdUrl(hd);
+      }
     }
   };
 
@@ -145,11 +206,13 @@ export function CspSafeMediaThumb({
   };
 
   const isVideo = kind === 'video' || /\.(mp4|mov|webm|mkv)$/i.test(cleanKey);
+  const lightboxSrc = hdUrl || dataUrl;
 
   return (
     <>
       <div
         className="ds-thumb"
+        title={errorReason || undefined}
         style={{
           position: 'relative',
           cursor: dataUrl ? 'zoom-in' : undefined,
@@ -188,7 +251,7 @@ export function CspSafeMediaThumb({
           <div className="ds-stack" style={{ alignItems: 'center', gap: 4 }}>
             {isVideo ? <Video size={22} aria-hidden="true" /> : <ImageIcon size={22} aria-hidden="true" />}
             <span className="ds-mono" style={{ fontSize: 11 }}>
-              {failed ? t('无可用缩略图', 'NO PREVIEW') : kind.toUpperCase()}
+              {errorReason ? t('点击重试预览', 'RETRY PREVIEW') : kind.toUpperCase()}
             </span>
           </div>
         )}
@@ -197,7 +260,7 @@ export function CspSafeMediaThumb({
       <dialog
         ref={dialogRef}
         className="ds-dialog"
-        style={{ width: 'min(920px, calc(100vw - 24px))' }}
+        style={{ width: 'min(960px, calc(100vw - 24px))' }}
         aria-labelledby={titleId}
         {...({ closedby: 'any' } as Record<string, unknown>)}
         onPointerDown={(e) => {
@@ -218,14 +281,39 @@ export function CspSafeMediaThumb({
         }}
       >
         <div className="ds-between">
-          <h1 id={titleId} className="ds-dialog-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {alt}
-          </h1>
-          <button type="button" className="ds-btn" autoFocus onClick={closeLightbox}>
-            {t('关闭预览', 'Close')}
-          </button>
+          <div className="ds-row">
+            <h1 id={titleId} className="ds-dialog-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {alt}
+            </h1>
+            {hdLoading && (
+              <span className="ds-badge" data-tone="info">
+                <Loader2 size={11} className="ds-spin" aria-hidden="true" />
+                <span>{t('正在加载高清图...', 'Loading HD...')}</span>
+              </span>
+            )}
+            {hdUrl && (
+              <span className="ds-badge" data-tone="lime">
+                HD 1440P
+              </span>
+            )}
+          </div>
+          <div className="ds-row">
+            {cleanKey.startsWith('/') && (
+              <button
+                type="button"
+                className="ds-btn"
+                onClick={() => void transport.openLocalFileInAuxPane(cleanKey)}
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+                <span>{t('侧栏打开原文件', 'Open File')}</span>
+              </button>
+            )}
+            <button type="button" className="ds-btn" autoFocus onClick={closeLightbox}>
+              {t('关闭预览', 'Close')}
+            </button>
+          </div>
         </div>
-        {dataUrl && (
+        {lightboxSrc && (
           <div
             style={{
               width: '100%',
@@ -238,7 +326,7 @@ export function CspSafeMediaThumb({
             }}
           >
             <img
-              src={dataUrl}
+              src={lightboxSrc}
               alt={alt}
               style={{ maxWidth: '100%', maxHeight: 'calc(100vh - 140px)', objectFit: 'contain', display: 'block' }}
             />
