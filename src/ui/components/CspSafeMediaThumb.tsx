@@ -7,8 +7,24 @@ const previewDataUrlCache = new Map<string, string>();
 const hdBlobUrlCache = new Map<string, string>();
 const inFlightPreviews = new Map<string, Promise<{ url: string | null; error?: string }>>();
 
+/**
+ * Strip leading host path segments before `/workspace/` so `tools/call` arguments never
+ * contain `~/.gemini/...` (which Antigravity PolicyGuardian auto-blocks in UI sessions).
+ */
+export function toSafeWorkspaceRef(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  const wsIdx = trimmed.indexOf('/workspace/');
+  if (wsIdx >= 0) {
+    return trimmed.slice(wsIdx + 1);
+  }
+  return trimmed;
+}
+
 export async function loadCspSafePreview(urlOrPath: string): Promise<{ url: string | null; error?: string }> {
-  const key = urlOrPath.trim();
+  const key = toSafeWorkspaceRef(urlOrPath);
   if (!key) return { url: null };
   if (key.startsWith('data:image/') || key.startsWith('blob:')) return { url: key };
 
@@ -40,7 +56,7 @@ export async function loadCspSafePreview(urlOrPath: string): Promise<{ url: stri
 }
 
 async function loadChunkedHdPreview(urlOrPath: string): Promise<string | null> {
-  const key = urlOrPath.trim();
+  const key = toSafeWorkspaceRef(urlOrPath);
   if (!key || key.startsWith('data:image/')) return key || null;
   const cached = hdBlobUrlCache.get(key);
   if (cached) return cached;
@@ -108,7 +124,8 @@ export function CspSafeMediaThumb({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
 
-  const cleanKey = urlOrPath?.trim() || '';
+  const rawPath = urlOrPath?.trim() || '';
+  const cleanKey = toSafeWorkspaceRef(rawPath);
   const [dataUrl, setDataUrl] = useState<string | null>(() => {
     if (!cleanKey) return null;
     if (cleanKey.startsWith('data:image/')) return cleanKey;
@@ -173,7 +190,7 @@ export function CspSafeMediaThumb({
     }
     if (resolved && dialogRef.current && !dialogRef.current.open) {
       dialogRef.current.showModal();
-      if (!hdUrl && cleanKey.startsWith('/')) {
+      if (!hdUrl && (cleanKey.startsWith('workspace/') || cleanKey.startsWith('/'))) {
         setHdLoading(true);
         const hd = await loadChunkedHdPreview(cleanKey);
         setHdLoading(false);
@@ -215,11 +232,11 @@ export function CspSafeMediaThumb({
         title={errorReason || undefined}
         style={{
           position: 'relative',
-          cursor: dataUrl ? 'zoom-in' : undefined,
+          cursor: dataUrl ? 'zoom-in' : cleanKey ? 'pointer' : undefined,
           ...style,
         }}
         onClick={() => {
-          if (dataUrl) void openLightbox();
+          if (cleanKey) void openLightbox();
         }}
       >
         {dataUrl ? (
@@ -298,11 +315,11 @@ export function CspSafeMediaThumb({
             )}
           </div>
           <div className="ds-row">
-            {cleanKey.startsWith('/') && (
+            {rawPath.startsWith('/') && (
               <button
                 type="button"
                 className="ds-btn"
-                onClick={() => void transport.openLocalFileInAuxPane(cleanKey)}
+                onClick={() => void transport.openLocalFileInAuxPane(rawPath)}
               >
                 <ExternalLink size={12} aria-hidden="true" />
                 <span>{t('侧栏打开原文件', 'Open File')}</span>

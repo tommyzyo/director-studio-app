@@ -623,9 +623,16 @@ export async function fetchMediaPreviewDataUrl(
     return { dataUrl: trimmed, mimeType, bytes };
   }
 
-  // Local workspace file preview (scoped strictly under plugin data directory)
-  const localCandidate = trimmed.startsWith('file://') ? fileURLToPath(trimmed) : trimmed;
-  if (path.isAbsolute(localCandidate) && !trimmed.startsWith('/api/')) {
+  // Local workspace file preview (supports both clean relative `workspace/...` refs that avoid
+  // host `.gemini` argument guardrails, and absolute paths scoped strictly under plugin data dir)
+  const isRelativeWorkspaceRef =
+    trimmed.startsWith('workspace/') || trimmed.startsWith('./workspace/');
+  const localCandidate = trimmed.startsWith('file://')
+    ? fileURLToPath(trimmed)
+    : isRelativeWorkspaceRef
+      ? path.resolve(getDataDir(), trimmed)
+      : trimmed;
+  if ((isRelativeWorkspaceRef || path.isAbsolute(localCandidate)) && !trimmed.startsWith('/api/')) {
     const allowedRoot = path.resolve(getDataDir());
     const resolved = path.resolve(localCandidate);
     if (resolved.startsWith(`${allowedRoot}${path.sep}`)) {

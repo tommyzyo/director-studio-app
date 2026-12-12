@@ -671,13 +671,20 @@ export class StudioWorkspace {
           });
         }
 
-        // Auto-register primary generated artifact in local My Assets
+        // Auto-register primary generated artifact in local My Assets using clean relative ref
+        const relWorkspaceUrl = execRes.primaryOutputPath
+          ? `workspace/outputs/${path.basename(execRes.primaryOutputPath)}`
+          : execRes.primaryViewUrl;
         if (execRes.primaryOutputPath || execRes.primaryViewUrl) {
           await this.uploadAsset({
             name: execRes.artifacts[0]?.filename || `${reqId}.${synth.modality === 'image' ? 'png' : 'mp4'}`,
             kind: synth.modality,
-            path: execRes.primaryOutputPath,
-            url: execRes.primaryViewUrl,
+            path: relWorkspaceUrl,
+            url: relWorkspaceUrl,
+            sizeBytes:
+              execRes.primaryOutputPath && fsSync.existsSync(execRes.primaryOutputPath)
+                ? fsSync.statSync(execRes.primaryOutputPath).size
+                : undefined,
             tags: [synth.targetName, backendId],
           }).catch(() => {});
         }
@@ -686,8 +693,8 @@ export class StudioWorkspace {
           ...initialReq,
           status: 'succeeded',
           progress: 100,
-          outputPath: execRes.primaryOutputPath,
-          outputUrl: execRes.primaryViewUrl,
+          outputPath: relWorkspaceUrl,
+          outputUrl: relWorkspaceUrl,
           result: {
             promptId: execRes.promptId,
             backendId: execRes.backendId,
@@ -762,6 +769,7 @@ export class StudioWorkspace {
     path?: string;
     base64?: string;
     mimeType?: string;
+    sizeBytes?: number;
     tags?: string[];
     width?: number;
     height?: number;
@@ -772,17 +780,23 @@ export class StudioWorkspace {
       const id = `asset-${crypto.randomBytes(4).toString('hex')}`;
       const name = input.name?.trim() || `${id}.png`;
       let storedPath = input.path;
-      let sizeBytes: number | undefined;
+      let sizeBytes: number | undefined = input.sizeBytes;
 
       if (input.base64) {
         const mediaDir = await ensurePrivateDir(path.join(this.wsDir, 'media'), 0o700);
         const buf = Buffer.from(input.base64, 'base64');
-        storedPath = path.join(mediaDir, `${id}_${path.basename(name)}`);
-        await fs.writeFile(storedPath, buf);
+        const filename = `${id}_${path.basename(name)}`;
+        await fs.writeFile(path.join(mediaDir, filename), buf);
+        storedPath = `workspace/media/${filename}`;
         sizeBytes = buf.byteLength;
-      } else if (storedPath && fsSync.existsSync(storedPath)) {
-        const st = await fs.stat(storedPath).catch(() => null);
-        sizeBytes = st?.size;
+      } else if (storedPath) {
+        const fullCheck = path.isAbsolute(storedPath)
+          ? storedPath
+          : path.resolve(resolvePluginDataDir(), storedPath);
+        if (sizeBytes === undefined && fsSync.existsSync(fullCheck)) {
+          const st = await fs.stat(fullCheck).catch(() => null);
+          sizeBytes = st?.size;
+        }
       }
 
       const normKind: WorkspaceAssetRecord['kind'] =
