@@ -260,7 +260,7 @@ export function registerAgentStudioTools(server: McpServer): void {
         autoMountComfy: z.boolean().optional(),
         keepAliveEnabled: z.boolean().optional(),
         raceTimeoutSec: z.number().int().min(10).max(900).optional(),
-        waitSec: z.number().int().min(0).max(120).optional(),
+        waitSec: z.number().int().min(0).max(300).optional(),
       },
     },
     async (args) => {
@@ -776,7 +776,7 @@ export function registerAgentStudioTools(server: McpServer): void {
         'List, encode, inspect (including single-voice audio isolation check), assemble .references.safetensors scene packs, or generate with RefPacks.',
       inputSchema: {
         action: z
-          .enum(['list', 'encode', 'inspect', 'save_scene', 'delete', 'delete_scene', 'generate', 'profile', 'review'])
+          .enum(['list', 'encode', 'create', 'inspect', 'save_scene', 'delete', 'delete_scene', 'generate', 'profile', 'review'])
           .default('list'),
         filename: z.string().optional(),
         sceneFilename: z.string().optional(),
@@ -786,6 +786,9 @@ export function registerAgentStudioTools(server: McpServer): void {
         character: z.string().optional(),
         state: z.string().optional(),
         sourcePath: z.string().optional(),
+        encodeOnGpu: z.boolean().optional(),
+        referenceMegapixels: z.number().optional(),
+        backendId: z.string().optional(),
         assetIds: z.array(z.string()).optional(),
         slots: z.array(REFPACK_SLOT_SCHEMA).optional(),
         prompt: z.string().optional(),

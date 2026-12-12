@@ -127,6 +127,7 @@ export interface WorkspaceShotRecord {
   previewUrl?: string;
   clipUrl?: string;
   clipPath?: string;
+  comfyRelPath?: string;
   takes?: string[];
   seamOverrides?: Record<string, unknown>;
   score?: number;
@@ -805,6 +806,7 @@ export class StudioWorkspace {
             backendId: execRes.backendId,
             backendName: execRes.backendName,
             artifacts: execRes.artifacts,
+            ...(execRes.rawOutputs ? { rawOutputs: execRes.rawOutputs } : {}),
           },
           updatedAt: new Date().toISOString(),
         });
@@ -1054,20 +1056,71 @@ export class StudioWorkspace {
     }
 
     if (action === 'encode' || action === 'create' || action === 'save_scene') {
+      const isScene = action === 'save_scene';
+      const rawName = String(body.filename || body.name || body.character || (isScene ? 'scene' : 'char_ref'));
+      const cleanBase = rawName.replace(/\.(references\.)?safetensors$/i, '');
+      const filename = isScene ? `${cleanBase}.references.safetensors` : `${cleanBase}.safetensors`;
+      const sourcePath = typeof body.sourcePath === 'string' ? body.sourcePath.trim() : '';
+      let gpuEncodeResult: Record<string, unknown> | undefined;
+
+      // Optional live GPU `.safetensors` RefPack encoding on active ComfyUI (Colab Cloud or Local ComfyUI)
+      if (!isScene && body.encodeOnGpu === true && sourcePath && fsSync.existsSync(sourcePath)) {
+        const target = await backendRegistry.resolveTargetBackend({
+          backendId: typeof body.backendId === 'string' ? body.backendId : undefined,
+          policy: typeof body.computePolicy === 'string' ? body.computePolicy : undefined,
+          vramRequiredGb: 16,
+        });
+        if (target.mode === 'colab' || target.mode === 'comfyui') {
+          const uploadedImg = await backendRegistry.uploadInputImage(
+            target,
+            sourcePath,
+            `refpack_src_${cleanBase}${path.extname(sourcePath) || '.png'}`,
+          );
+          const encodeGraph: Record<string, Record<string, unknown>> = {
+            '1': { class_type: 'VAELoader', inputs: { vae_name: 'minimax_h3_video_vae_fp16.safetensors' } },
+            '2': { class_type: 'LoadImage', inputs: { image: uploadedImg } },
+            '3': {
+              class_type: 'BExplainsH3EncodeImages',
+              inputs: {
+                vae: ['1', 0],
+                images: ['2', 0],
+                name: String(body.name || cleanBase),
+                reference_megapixels: Number(body.referenceMegapixels ?? 1.0),
+              },
+            },
+            '4': {
+              class_type: 'BExplainsSaveRefPack',
+              inputs: {
+                refpack: ['3', 0],
+                filename,
+                overwrite: true,
+              },
+            },
+          };
+          const execRes = await backendRegistry.executeComfyGraph(target, encodeGraph, {
+            timeoutMs: 180_000,
+          });
+          if (execRes.status === 'failed') {
+            throw new Error(execRes.error || `GPU 编码 RefPack (${filename}) 失败`);
+          }
+          gpuEncodeResult = {
+            encodedOnBackend: execRes.backendId,
+            backendName: execRes.backendName,
+            promptId: execRes.promptId,
+          };
+        }
+      }
+
       return withDomainLock('ws:refpacks', async () => {
         const refpacks = await readJsonFile<WorkspaceRefPackRecord[]>(this.refpacksPath, []);
-        const isScene = action === 'save_scene';
-        const rawName = String(body.filename || body.name || body.character || (isScene ? 'scene' : 'char_ref'));
-        const cleanBase = rawName.replace(/\.(references\.)?safetensors$/i, '');
-        const filename = isScene ? `${cleanBase}.references.safetensors` : `${cleanBase}.safetensors`;
         const role = String(body.role || (isScene ? 'scene' : 'character'));
         const slots = isScene
           ? normalizeRefPackSlots(body.slots as Array<RefPackSlotInput | string> | undefined)
           : undefined;
         const sourceAssets = Array.isArray(body.assetIds)
           ? body.assetIds.map(String)
-          : typeof body.sourcePath === 'string'
-            ? [body.sourcePath]
+          : sourcePath
+            ? [sourcePath]
             : [];
 
         const record: WorkspaceRefPackRecord = {
@@ -1081,14 +1134,22 @@ export class StudioWorkspace {
           imageCount: isScene ? (slots?.length ?? 0) : Math.max(1, sourceAssets.length),
           sourceAssets,
           ...(slots ? { slots, isSceneBundle: true } : {}),
-          previewUrl: typeof body.previewUrl === 'string' ? body.previewUrl : undefined,
+          previewUrl:
+            typeof body.previewUrl === 'string'
+              ? body.previewUrl
+              : sourcePath || undefined,
           anchorPrompt: typeof body.anchorPrompt === 'string' ? body.anchorPrompt : undefined,
           updatedAt: new Date().toISOString(),
         };
 
         const next = [record, ...refpacks.filter((r) => r.id !== record.id)];
         await writeJsonAtomic(this.refpacksPath, next, { mode: 0o600 });
-        return { ok: true, refpack: record, refpacks: next };
+        return {
+          ok: true,
+          refpack: record,
+          refpacks: next,
+          ...(gpuEncodeResult ? { gpuEncode: gpuEncodeResult } : {}),
+        };
       });
     }
 
@@ -1301,6 +1362,41 @@ export class StudioWorkspace {
 
     const projects = await this.ensureProjectsLoaded();
     const proj = (input.projectId ? projects.find((p) => p.id === input.projectId) : undefined) ?? projects[0];
+    const activeBr = input.branch && proj.branches[input.branch] ? input.branch : proj.activeBranch;
+    const existingShots = proj.branches[activeBr] ?? [];
+    const sequenceStr = existingShots
+      .map((s) => s.comfyRelPath || `${proj.id}/${s.title}`)
+      .filter(Boolean)
+      .join('\n');
+
+    let pinState = '';
+    if (relation === 'extend' && existingShots.length > 0) {
+      const srcIdx =
+        typeof input.fromClipIndex === 'number' && existingShots[input.fromClipIndex]
+          ? input.fromClipIndex
+          : existingShots.length - 1;
+      const srcClip = existingShots[srcIdx].comfyRelPath || `${proj.id}/${existingShots[srcIdx].title}`;
+      pinState = JSON.stringify({ role: 'extend', source: srcClip, window: '39' });
+    } else if (relation === 'prepend' && existingShots.length > 0) {
+      const dstIdx =
+        typeof input.toClipIndex === 'number' && existingShots[input.toClipIndex]
+          ? input.toClipIndex
+          : 0;
+      const dstClip = existingShots[dstIdx].comfyRelPath || `${proj.id}/${existingShots[dstIdx].title}`;
+      pinState = JSON.stringify({ role: 'prepend', source: dstClip, window: '39' });
+    } else if (relation === 'bridge' && existingShots.length >= 2) {
+      const fromIdx =
+        typeof input.fromClipIndex === 'number' && existingShots[input.fromClipIndex]
+          ? input.fromClipIndex
+          : 0;
+      const toIdx =
+        typeof input.toClipIndex === 'number' && existingShots[input.toClipIndex]
+          ? input.toClipIndex
+          : existingShots.length - 1;
+      const src1 = existingShots[fromIdx].comfyRelPath || `${proj.id}/${existingShots[fromIdx].title}`;
+      const src2 = existingShots[toIdx].comfyRelPath || `${proj.id}/${existingShots[toIdx].title}`;
+      pinState = JSON.stringify({ role: 'bridge', source: src1, source2: src2, window: '39' });
+    }
 
     const { request } = await this.submitJob({
       product: 'obvpm_shot',
@@ -1308,6 +1404,8 @@ export class StudioWorkspace {
       params: {
         project: proj.id,
         mode: relation,
+        sequence: sequenceStr,
+        pinState,
         prompt: input.prompt,
         negativePrompt: input.negativePrompt,
         durationSeconds: snappedSec,
@@ -1331,7 +1429,24 @@ export class StudioWorkspace {
       outputPrefix: `${proj.id}/clip`,
     });
 
-    if (input.autoAppend !== false) {
+    // Extract actual saved ComfyUI output-relative clip path & measured seam continuity from H3ResultPreview
+    let actualComfyRel: string | undefined;
+    let measuredSeam: Record<string, unknown> | undefined;
+    const rawOutputs = (request.result?.rawOutputs as Record<string, Record<string, unknown>> | undefined) || {};
+    for (const nodeOut of Object.values(rawOutputs)) {
+      const h3Res = nodeOut?.h3_result;
+      if (Array.isArray(h3Res) && h3Res[0] && typeof h3Res[0] === 'object') {
+        const rec = h3Res[0] as Record<string, unknown>;
+        if (typeof rec.clip === 'string' && rec.clip.trim()) {
+          actualComfyRel = rec.clip.trim().replace(/^\/+/, '');
+        }
+        if (rec.seam && typeof rec.seam === 'object') {
+          measuredSeam = rec.seam as Record<string, unknown>;
+        }
+      }
+    }
+
+    if (input.autoAppend !== false && request.status !== 'failed') {
       await withDomainLock('ws:projects', async () => {
         const all = await this.ensureProjectsLoaded();
         const target = all.find((p) => p.id === proj.id) ?? all[0];
@@ -1339,9 +1454,12 @@ export class StudioWorkspace {
         const shots = [...(target.branches[br] ?? [])];
         const idx = input.shotId ? shots.findIndex((s) => s.id === input.shotId) : -1;
         const shotNumber = idx >= 0 ? shots[idx].index : shots.length + 1;
-        const clipName = `clip_${String(shotNumber).padStart(5, '0')}.mp4`;
+        const clipName = actualComfyRel
+          ? path.posix.basename(actualComfyRel)
+          : `clip_${String(shotNumber).padStart(5, '0')}.mp4`;
+        const comfyRel = actualComfyRel || `${proj.id}/${clipName}`;
         const shotRecord: WorkspaceShotRecord = {
-          id: input.shotId || `${proj.id}/${clipName}`,
+          id: input.shotId || comfyRel,
           index: shotNumber,
           title: clipName,
           mode: target.mode,
@@ -1354,9 +1472,11 @@ export class StudioWorkspace {
           camera: `${relation} · ${frames}f · mctx`,
           prompt: input.prompt,
           dialogue: input.dialogue,
-          clipPath: request.outputPath || `${proj.id}/${clipName}`,
+          clipPath: request.outputPath || comfyRel,
+          comfyRelPath: comfyRel,
           clipUrl: request.outputUrl,
-          takes: [request.outputPath || `${proj.id}/${clipName}`],
+          takes: [request.outputPath || comfyRel],
+          ...(measuredSeam ? { seamOverrides: { measuredSeam } } : {}),
         };
         if (idx >= 0) shots[idx] = shotRecord;
         else shots.push(shotRecord);
@@ -1539,6 +1659,14 @@ export class StudioWorkspace {
     const projects = await this.ensureProjectsLoaded();
     const proj = (input.projectId ? projects.find((p) => p.id === input.projectId) : undefined) ?? projects[0];
     const preset = input.preset || 'upscale_detail_vae_2x_clean';
+    const activeShots = proj.branches[proj.activeBranch] ?? [];
+    const targetShots = input.shotId
+      ? activeShots.filter((s) => s.id === input.shotId || s.comfyRelPath === input.shotId)
+      : activeShots;
+    const sequenceStr = targetShots
+      .map((s) => s.comfyRelPath || `${proj.id}/${s.title}`)
+      .filter(Boolean)
+      .join('\n');
 
     const { request } = await this.submitJob({
       product: 'obvpm_upscale',
@@ -1546,7 +1674,9 @@ export class StudioWorkspace {
       params: {
         project: proj.id,
         shotId: input.shotId,
+        sequence: sequenceStr,
         preset,
+        targetMp: 2.1,
         denoise: input.denoise ?? 0.2,
         ...(input.steps ? { steps: input.steps } : {}),
         relayVsrPostprocess: Boolean(input.relayVsrPostprocess),

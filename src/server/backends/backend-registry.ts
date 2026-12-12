@@ -25,6 +25,7 @@ import {
   executeWorkflowOnComfyNode,
   freeComfyNodeVram,
   probeComfyNode,
+  uploadImageToComfyNode,
   type ComfyExecutionResult,
   type ComfyNodeBackendConfig,
   type ProbedGpuTelemetry,
@@ -564,10 +565,74 @@ export class BackendRegistry {
       await colabEngine.setKeepAlive(runtime.endpoint, true).catch(() => {});
     }
 
-    options?.onProgress?.(10, `正在核验 Colab (${runtime.accelerator}) ComfyUI (:8188) 就绪状态...`);
-    const booted = await colabEngine.bootComfyUiOnRuntime(runtime.endpoint, { autoMountDrive: true });
-    if (booted.comfyStatus !== 'ready') {
-      throw new Error(booted.comfyError || `Colab 实例 (${runtime.endpoint}) 上的 ComfyUI (:8188) 未就绪。`);
+    if (runtime.comfyStatus !== 'ready') {
+      options?.onProgress?.(10, `正在冷启动并核验 Colab (${runtime.accelerator}) ComfyUI (:8188)...`);
+      const booted = await colabEngine.bootComfyUiOnRuntime(runtime.endpoint, { autoMountDrive: true });
+      if (booted.comfyStatus !== 'ready') {
+        throw new Error(booted.comfyError || `Colab 实例 (${runtime.endpoint}) 上的 ComfyUI (:8188) 未就绪。`);
+      }
+    }
+
+    // Adapt MiniMax-H3-Image T2I graph to Krea 2 Turbo automatically if Colab Drive capsule carries Krea 2 weights
+    let effectiveGraph = workflowGraph;
+    const node1 = workflowGraph['1'] as Record<string, unknown> | undefined;
+    const node1Inputs = (node1?.inputs as Record<string, unknown> | undefined) || {};
+    const node5 = workflowGraph['5'] as Record<string, unknown> | undefined;
+    if (
+      node1?.class_type === 'UNETLoader' &&
+      node1Inputs.unet_name === 'minimax_h3_image_pruned_int8_convrot.safetensors' &&
+      node5?.class_type === 'MiniMaxH3ImageConditioning'
+    ) {
+      try {
+        const objRes = await colabEngine.callComfyHttpOnRuntime(
+          runtime.endpoint,
+          'GET',
+          '/object_info/UNETLoader',
+          undefined,
+          15_000,
+        );
+        const objRec = (objRes.body && typeof objRes.body === 'object' ? objRes.body : {}) as Record<string, unknown>;
+        const unetInfo = (objRec.UNETLoader as Record<string, unknown> | undefined) || {};
+        const reqInfo = ((unetInfo.input as Record<string, unknown> | undefined)?.required as Record<string, unknown> | undefined) || {};
+        const unetChoices = Array.isArray((reqInfo.unet_name as unknown[])?.[0])
+          ? ((reqInfo.unet_name as unknown[][])[0] as string[])
+          : [];
+        if (
+          !unetChoices.includes('minimax_h3_image_pruned_int8_convrot.safetensors') &&
+          unetChoices.includes('krea2_turbo_fp8_scaled.safetensors')
+        ) {
+          const condIn = (node5.inputs as Record<string, unknown> | undefined) || {};
+          const ksIn = ((workflowGraph['7'] as Record<string, unknown> | undefined)?.inputs as Record<string, unknown> | undefined) || {};
+          const saveIn = ((workflowGraph['9'] as Record<string, unknown> | undefined)?.inputs as Record<string, unknown> | undefined) || {};
+          effectiveGraph = {
+            '1': { class_type: 'UNETLoader', inputs: { unet_name: 'krea2_turbo_fp8_scaled.safetensors', weight_dtype: 'default' } },
+            '2': { class_type: 'CLIPLoader', inputs: { clip_name: 'qwen3vl_4b_fp8_scaled.safetensors', type: 'krea2', device: 'default' } },
+            '3': { class_type: 'VAELoader', inputs: { vae_name: 'qwen_image_vae.safetensors' } },
+            '4': { class_type: 'CLIPTextEncode', inputs: { text: String(condIn.prompt ?? ''), clip: ['2', 0] } },
+            '5': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['4', 0] } },
+            '6': { class_type: 'EmptySD3LatentImage', inputs: { width: Number(condIn.width ?? 1664), height: Number(condIn.height ?? 928), batch_size: 1 } },
+            '7': {
+              class_type: 'KSampler',
+              inputs: {
+                model: ['1', 0],
+                positive: ['4', 0],
+                negative: ['5', 0],
+                latent_image: ['6', 0],
+                seed: Number(ksIn.seed ?? 42),
+                steps: Number(ksIn.steps ?? 6),
+                cfg: 1.0,
+                sampler_name: 'euler',
+                scheduler: 'simple',
+                denoise: 1.0,
+              },
+            },
+            '8': { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } },
+            '9': { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: String(saveIn.filename_prefix ?? 'director_studio') } },
+          };
+        }
+      } catch {
+        // fall through with original workflow
+      }
     }
 
     const clientId = `ds-colab-${crypto.randomUUID()}`;
@@ -575,7 +640,7 @@ export class BackendRegistry {
       runtime.endpoint,
       'POST',
       '/prompt',
-      { prompt: workflowGraph, client_id: clientId },
+      { prompt: effectiveGraph, client_id: clientId },
       45_000,
     );
     if (submitRes.status >= 400 || !submitRes.body || typeof submitRes.body !== 'object') {
@@ -592,25 +657,37 @@ export class BackendRegistry {
     const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
-      const histRes = await colabEngine.callComfyHttpOnRuntime(
-        runtime.endpoint,
-        'GET',
-        `/history/${encodeURIComponent(promptId)}`,
-        undefined,
-        20_000,
-      );
-      if (histRes.status === 200 && histRes.body && typeof histRes.body === 'object') {
+      let histRes: { status: number; body: unknown } | null = null;
+      try {
+        histRes = await colabEngine.callComfyHttpOnRuntime(
+          runtime.endpoint,
+          'GET',
+          `/history/${encodeURIComponent(promptId)}`,
+          undefined,
+          12_000,
+        );
+      } catch {
+        // ComfyUI main thread may be momentarily busy streaming multi-GB safetensors from DriveFS; keep polling
+      }
+      if (histRes && histRes.status === 200 && histRes.body && typeof histRes.body === 'object') {
         const entry = (histRes.body as Record<string, Record<string, unknown>>)[promptId];
         if (entry) {
           const statusObj = (entry.status as Record<string, unknown> | undefined) || {};
           if (statusObj.status_str === 'error') {
+            const msgs = Array.isArray(statusObj.messages) ? (statusObj.messages as unknown[][]) : [];
+            const errTuple = msgs.find((m) => Array.isArray(m) && m[0] === 'execution_error');
+            const errPayload = (errTuple?.[1] as Record<string, unknown> | undefined) || {};
+            const detail =
+              typeof errPayload.exception_message === 'string'
+                ? `${String(errPayload.node_type || 'Node')}: ${errPayload.exception_message.trim()}`
+                : JSON.stringify(statusObj.messages ?? 'error').slice(-260);
             return {
               promptId,
               backendId: 'colab-cloud',
               backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
               status: 'failed',
               artifacts: [],
-              error: `Colab ComfyUI 推理报错: ${JSON.stringify(statusObj.messages ?? 'error').slice(0, 220)}`,
+              error: `Colab ComfyUI 推理报错: ${detail.slice(0, 280)}`,
             };
           }
 
@@ -643,10 +720,31 @@ export class BackendRegistry {
           };
         }
       }
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 3000));
     }
 
     throw new Error(`Colab ComfyUI 渲染等待超时 (promptId=${promptId})`);
+  }
+
+  async uploadInputImage(
+    target:
+      | { mode: 'colab'; backend: ColabCloudBackendConfig }
+      | { mode: 'comfyui'; backend: ComfyNodeBackendConfig },
+    localFilePath: string,
+    targetFilename?: string,
+    colabAccountId?: string,
+  ): Promise<string> {
+    const cleanName = (targetFilename || path.basename(localFilePath)).replace(/[^A-Za-z0-9._-]+/g, '_');
+    if (target.mode === 'comfyui') {
+      return uploadImageToComfyNode(target.backend, localFilePath, cleanName);
+    }
+    const runtime = await colabEngine.pickActiveRuntime(colabAccountId);
+    if (!runtime) {
+      throw new Error('当前没有运行中的 Colab GPU 实例可用于上传输入图像。');
+    }
+    const bytes = await fs.readFile(localFilePath);
+    await colabEngine.uploadFileToColab(runtime.endpoint, `content/ComfyUI/input/${cleanName}`, bytes);
+    return cleanName;
   }
 
   async freeLocalBackendVram(backendId?: string): Promise<{ freed: string[] }> {

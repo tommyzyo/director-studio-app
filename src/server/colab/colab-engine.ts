@@ -210,6 +210,7 @@ export class ColabEngine {
   private readonly accessTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
   private readonly inFlightTokenRefresh = new Map<string, Promise<string>>();
   private readonly activeRaceControllers = new Map<string, AbortController>();
+  private readonly kernelExecQueues = new Map<string, Promise<unknown>>();
   private proxyAgentCache: { url: string; agent: ProxyAgent } | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -247,6 +248,10 @@ export class ColabEngine {
 
   private credentialPath(accountId: string): string {
     return path.join(this.colabDir, 'credentials', `${sanitizeSlugId(accountId, 'acct')}.json`);
+  }
+
+  private dfsCredentialPath(accountId: string): string {
+    return path.join(this.colabDir, 'credentials', `${sanitizeSlugId(accountId, 'acct')}.dfs.json`);
   }
 
   async getConfig(): Promise<ColabEngineConfig> {
@@ -305,25 +310,37 @@ export class ColabEngine {
       signal?: AbortSignal;
     } = {},
   ): Promise<{ ok: boolean; status: number; text: string; bytes: Buffer; headers: Headers }> {
-    const dispatcher = await this.getDispatcher();
-    const timeoutSignal = AbortSignal.timeout(init.timeoutMs ?? 20_000);
-    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
-    const res = await undiciFetch(url, {
-      method: init.method ?? 'GET',
-      headers: init.headers,
-      body: init.body,
-      dispatcher,
-      signal,
-    });
-    const arr = await res.arrayBuffer();
-    const bytes = Buffer.from(arr);
-    return {
-      ok: res.ok,
-      status: res.status,
-      text: bytes.toString('utf-8'),
-      bytes,
-      headers: res.headers as unknown as Headers,
-    };
+    const method = init.method ?? 'GET';
+    const maxAttempts = method === 'GET' && !init.signal ? 2 : 1;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const dispatcher = await this.getDispatcher();
+        const timeoutSignal = AbortSignal.timeout(init.timeoutMs ?? 35_000);
+        const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+        const res = await undiciFetch(url, {
+          method,
+          headers: init.headers,
+          body: init.body,
+          dispatcher,
+          signal,
+        });
+        const arr = await res.arrayBuffer();
+        const bytes = Buffer.from(arr);
+        return {
+          ok: res.ok,
+          status: res.status,
+          text: bytes.toString('utf-8'),
+          bytes,
+          headers: res.headers as unknown as Headers,
+        };
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= maxAttempts) throw err;
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
+    throw lastErr;
   }
 
   // ==========================================================================
@@ -521,6 +538,21 @@ export class ColabEngine {
       (typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : '') ||
       (await this.fetchGoogleEmail(refreshed.accessToken));
 
+    const parsedScopes = Array.isArray(parsed.scopes) ? parsed.scopes.map((s) => String(s)) : [];
+    const isDfsOnlyCreds =
+      parsed.flavor === 'dfs' ||
+      (parsedScopes.includes('https://www.googleapis.com/auth/drive') &&
+        !parsedScopes.some((s) => s.includes('colaboratory')));
+
+    if (isDfsOnlyCreds) {
+      const existing = (await this.listAccounts()).find((a) => a.email.toLowerCase() === email.toLowerCase());
+      if (existing) {
+        await ensurePrivateDir(path.join(this.colabDir, 'credentials'), 0o700);
+        await writeJsonAtomic(this.dfsCredentialPath(existing.id), parsed, { mode: 0o600 });
+        return existing;
+      }
+    }
+
     const account = await this.upsertAuthorizedAccount({
       email,
       label: params.label?.trim(),
@@ -585,6 +617,24 @@ export class ColabEngine {
         importedCount += 1;
       } catch {
         // skip invalid or expired credential files cleanly
+      }
+    }
+
+    // Also import optional zero-browser DriveFS credential file (~/.config/colab-cli/dfs_credentials.json)
+    const cliDfs = path.join(home, '.config', 'colab-cli', 'dfs_credentials.json');
+    if (fsSync.existsSync(cliDfs)) {
+      try {
+        const dfsObj = JSON.parse(await fs.readFile(cliDfs, 'utf-8')) as Record<string, unknown>;
+        const dfsEmail = typeof dfsObj.email === 'string' ? dfsObj.email.trim().toLowerCase() : '';
+        const accounts = await this.listAccounts();
+        const match =
+          accounts.find((a) => dfsEmail && a.email.toLowerCase() === dfsEmail) ?? accounts[0];
+        if (match && typeof dfsObj.refresh_token === 'string') {
+          await ensurePrivateDir(path.join(this.colabDir, 'credentials'), 0o700);
+          await writeJsonAtomic(this.dfsCredentialPath(match.id), dfsObj, { mode: 0o600 });
+        }
+      } catch {
+        // optional
       }
     }
 
@@ -1162,84 +1212,104 @@ export class ColabEngine {
     const useHm = spec.highMem && spec.accelerator !== 'L4';
     const assignPath = `/tun/m/assign?nbh=${encodeURIComponent(nbh)}&variant=GPU&accelerator=${encodeURIComponent(spec.accelerator)}${useHm ? '&shape=hm' : ''}`;
 
-    const getRes = await this.callColabTun(account.id, assignPath, {
-      method: 'GET',
-      timeoutMs: 15_000,
-      signal,
-    });
-    if (getRes.status === 401) {
-      return { ok: false, code: 'AUTH_ERROR', message: '账号 OAuth 已失效 (401)' };
-    }
-    if (getRes.status === 412 || getRes.status === 403) {
-      return { ok: false, code: 'QUOTA_412', message: `账号并发或配额受限 (${getRes.status})` };
-    }
-    if (getRes.status === 429) {
-      return { ok: false, code: 'RATE_LIMITED', message: '触发频控 (429)' };
-    }
-    if (!getRes.ok) {
-      return { ok: false, code: 'NO_CAPACITY', message: `库存不足 (${getRes.status})` };
-    }
+    try {
+      const getRes = await this.callColabTun(account.id, assignPath, {
+        method: 'GET',
+        timeoutMs: 18_000,
+        signal,
+      });
+      if (getRes.status === 401) {
+        return { ok: false, code: 'AUTH_ERROR', message: '账号 OAuth 已失效 (401)' };
+      }
+      if (getRes.status === 412 || getRes.status === 403) {
+        return { ok: false, code: 'QUOTA_412', message: `账号并发或配额受限 (${getRes.status})` };
+      }
+      if (getRes.status === 429) {
+        return { ok: false, code: 'RATE_LIMITED', message: '触发频控 (429)' };
+      }
+      if (!getRes.ok) {
+        return { ok: false, code: 'NO_CAPACITY', message: `${spec.label} 库存不足 (${getRes.status})` };
+      }
 
-    const getData = JSON.parse(stripXssi(getRes.text) || '{}') as Record<string, unknown>;
-    const existingProxy = (getData.runtimeProxyInfo as Record<string, unknown> | undefined) || {};
-    if (typeof getData.endpoint === 'string' && getData.endpoint && typeof existingProxy.url === 'string') {
+      let getData: Record<string, unknown> = {};
+      try {
+        getData = JSON.parse(stripXssi(getRes.text) || '{}') as Record<string, unknown>;
+      } catch {
+        return { ok: false, code: 'NO_CAPACITY', message: `${spec.label} 分配接口返回非 JSON (${getRes.status})` };
+      }
+
+      const existingProxy = (getData.runtimeProxyInfo as Record<string, unknown> | undefined) || {};
+      if (typeof getData.endpoint === 'string' && getData.endpoint && typeof existingProxy.url === 'string') {
+        const cfg = await this.getConfig();
+        const session = await this.upsertSession(getData.endpoint, {
+          accountId: account.id,
+          accountLabel: account.label,
+          accountEmail: account.email,
+          accelerator: String(getData.accelerator || spec.accelerator),
+          machineShape: useHm ? 'High-RAM' : 'Standard',
+          proxyUrl: String(existingProxy.url),
+          proxyToken: String(existingProxy.token || ''),
+          tokenExpiresAt: new Date(Date.now() + Number(existingProxy.tokenExpiresInSeconds ?? 3600) * 1000).toISOString(),
+          keepAliveEnabled: cfg.defaultKeepAlive,
+          vramTotalGb: spec.vramGb,
+        });
+        return { ok: true, session };
+      }
+
+      const xsrfToken = typeof getData.token === 'string' ? getData.token : '';
+      if (!xsrfToken) {
+        return { ok: false, code: 'NO_CAPACITY', message: `${spec.label} 当前无可用库存` };
+      }
+
+      // Google Colab VM allocation POST commonly takes 20-35s before returning 200 or 503.
+      const postRes = await this.callColabTun(account.id, assignPath, {
+        method: 'POST',
+        headers: { 'X-Goog-Colab-Token': xsrfToken },
+        timeoutMs: 48_000,
+      });
+      if (postRes.status === 412 || postRes.status === 403) {
+        return { ok: false, code: 'QUOTA_412', message: `账号并发受限 (${postRes.status})` };
+      }
+      if (postRes.status === 429) {
+        return { ok: false, code: 'RATE_LIMITED', message: '触发频控 (429)' };
+      }
+      if (!postRes.ok) {
+        return { ok: false, code: 'NO_CAPACITY', message: `${spec.label} 当前暂无可用显卡库存 (${postRes.status})` };
+      }
+
+      let postData: Record<string, unknown> = {};
+      try {
+        postData = JSON.parse(stripXssi(postRes.text) || '{}') as Record<string, unknown>;
+      } catch {
+        return { ok: false, code: 'NO_CAPACITY', message: `${spec.label} 分配响应非 JSON` };
+      }
+      const proxy = (postData.runtimeProxyInfo as Record<string, unknown> | undefined) || {};
+      if (typeof postData.endpoint !== 'string' || !postData.endpoint || typeof proxy.url !== 'string') {
+        return { ok: false, code: 'NO_CAPACITY', message: `${spec.label} 当前暂无可用显卡库存` };
+      }
+
       const cfg = await this.getConfig();
-      const session = await this.upsertSession(getData.endpoint, {
+      const session = await this.upsertSession(postData.endpoint, {
         accountId: account.id,
         accountLabel: account.label,
         accountEmail: account.email,
-        accelerator: String(getData.accelerator || spec.accelerator),
+        accelerator: String(postData.accelerator || spec.accelerator),
         machineShape: useHm ? 'High-RAM' : 'Standard',
-        proxyUrl: String(existingProxy.url),
-        proxyToken: String(existingProxy.token || ''),
-        tokenExpiresAt: new Date(Date.now() + Number(existingProxy.tokenExpiresInSeconds ?? 3600) * 1000).toISOString(),
+        proxyUrl: String(proxy.url),
+        proxyToken: String(proxy.token || ''),
+        tokenExpiresAt: new Date(Date.now() + Number(proxy.tokenExpiresInSeconds ?? 3600) * 1000).toISOString(),
         keepAliveEnabled: cfg.defaultKeepAlive,
         vramTotalGb: spec.vramGb,
       });
+      await this.probeRuntimeTelemetry(session).catch(() => {});
       return { ok: true, session };
+    } catch (err) {
+      if (signal?.aborted) {
+        return { ok: false, code: 'ERROR', message: '抢卡已取消' };
+      }
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
+      return { ok: false, code: 'NO_CAPACITY', message: `${spec.label}: ${msg.slice(0, 120)}` };
     }
-
-    const xsrfToken = typeof getData.token === 'string' ? getData.token : '';
-    if (!xsrfToken) {
-      return { ok: false, code: 'NO_CAPACITY', message: '当前无可用显卡库存' };
-    }
-
-    const postRes = await this.callColabTun(account.id, assignPath, {
-      method: 'POST',
-      headers: { 'X-Goog-Colab-Token': xsrfToken },
-      timeoutMs: 25_000,
-    });
-    if (postRes.status === 412 || postRes.status === 403) {
-      return { ok: false, code: 'QUOTA_412', message: `账号并发受限 (${postRes.status})` };
-    }
-    if (postRes.status === 429) {
-      return { ok: false, code: 'RATE_LIMITED', message: '触发频控 (429)' };
-    }
-    if (!postRes.ok) {
-      return { ok: false, code: 'NO_CAPACITY', message: '当前暂无可用显卡库存' };
-    }
-
-    const postData = JSON.parse(stripXssi(postRes.text) || '{}') as Record<string, unknown>;
-    const proxy = (postData.runtimeProxyInfo as Record<string, unknown> | undefined) || {};
-    if (typeof postData.endpoint !== 'string' || !postData.endpoint || typeof proxy.url !== 'string') {
-      return { ok: false, code: 'NO_CAPACITY', message: '当前暂无可用显卡库存' };
-    }
-
-    const cfg = await this.getConfig();
-    const session = await this.upsertSession(postData.endpoint, {
-      accountId: account.id,
-      accountLabel: account.label,
-      accountEmail: account.email,
-      accelerator: String(postData.accelerator || spec.accelerator),
-      machineShape: useHm ? 'High-RAM' : 'Standard',
-      proxyUrl: String(proxy.url),
-      proxyToken: String(proxy.token || ''),
-      tokenExpiresAt: new Date(Date.now() + Number(proxy.tokenExpiresInSeconds ?? 3600) * 1000).toISOString(),
-      keepAliveEnabled: cfg.defaultKeepAlive,
-      vramTotalGb: spec.vramGb,
-    });
-    await this.probeRuntimeTelemetry(session).catch(() => {});
-    return { ok: true, session };
   }
 
   // ==========================================================================
@@ -1400,8 +1470,11 @@ export class ColabEngine {
             if (outcome.code === 'AUTH_ERROR' || outcome.code === 'QUOTA_412') {
               blockedAccounts.add(acct.id);
               state.message = `${acct.label}: ${outcome.message}`;
+              await this.upsertRace({ ...state });
               return;
             }
+            state.message = outcome.message;
+            await this.upsertRace({ ...state });
             if (outcome.code === 'RATE_LIMITED') {
               await sleep(1800);
             }
@@ -1457,17 +1530,20 @@ export class ColabEngine {
     };
   }
 
-  async ensurePythonKernel(endpoint: string): Promise<string> {
+  async ensurePythonKernel(endpoint: string, forceRefresh = false): Promise<string> {
     const session = await this.ensureFreshSession(endpoint);
+    if (!forceRefresh && session.kernelId) {
+      return session.kernelId;
+    }
     const base = session.proxyUrl.replace(/\/+$/, '');
 
     const listRes = await this.fetchRaw(`${base}/api/kernels`, {
       headers: this.runtimeHeaders(session.proxyToken),
-      timeoutMs: 12_000,
+      timeoutMs: 25_000,
     });
     if (listRes.ok) {
       const kernels = JSON.parse(stripXssi(listRes.text) || '[]') as Array<{ id?: string; name?: string }>;
-      if (session.kernelId && kernels.some((k) => k.id === session.kernelId)) {
+      if (!forceRefresh && session.kernelId && kernels.some((k) => k.id === session.kernelId)) {
         return session.kernelId;
       }
       const py = kernels.find((k) => !k.name || k.name.includes('python') || k.name === 'ir');
@@ -1481,7 +1557,7 @@ export class ColabEngine {
       method: 'POST',
       headers: this.runtimeHeaders(session.proxyToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ name: 'python3' }),
-      timeoutMs: 15_000,
+      timeoutMs: 25_000,
     });
     if (!createRes.ok) {
       throw new Error(`创建 Colab Python Kernel 失败 (${createRes.status}): ${scrubSecrets(createRes.text.slice(0, 180))}`);
@@ -1496,9 +1572,37 @@ export class ColabEngine {
     endpoint: string,
     code: string,
     timeoutSec = 120,
+    options?: { onColabDfsRequest?: () => Promise<void> },
+  ): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
+    const prev = this.kernelExecQueues.get(endpoint) ?? Promise.resolve();
+    const runNext = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          return await this.executePythonOnColabSerial(endpoint, code, timeoutSec, options, false);
+        } catch {
+          return await this.executePythonOnColabSerial(endpoint, code, timeoutSec, options, true);
+        }
+      });
+    this.kernelExecQueues.set(endpoint, runNext);
+    try {
+      return await runNext;
+    } finally {
+      if (this.kernelExecQueues.get(endpoint) === runNext) {
+        this.kernelExecQueues.delete(endpoint);
+      }
+    }
+  }
+
+  private async executePythonOnColabSerial(
+    endpoint: string,
+    code: string,
+    timeoutSec = 120,
+    options?: { onColabDfsRequest?: () => Promise<void> },
+    forceKernelRefresh = false,
   ): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
     const session = await this.ensureFreshSession(endpoint);
-    const kernelId = await this.ensurePythonKernel(endpoint);
+    const kernelId = await this.ensurePythonKernel(endpoint, forceKernelRefresh);
     const dispatcher = await this.getDispatcher();
 
     const wsUrl = new URL(session.proxyUrl.replace(/\/+$/, ''));
@@ -1511,6 +1615,7 @@ export class ColabEngine {
     return new Promise((resolve, reject) => {
       const stdoutParts: string[] = [];
       const stderrParts: string[] = [];
+      const handledColabMsgIds = new Set<string>();
       let errMsg: string | undefined;
       let gotReply = false;
       let gotIdle = false;
@@ -1520,6 +1625,36 @@ export class ColabEngine {
         headers: this.runtimeHeaders(session.proxyToken),
         ...(dispatcher ? { dispatcher } : {}),
       });
+
+      const sendColabReplyFrame = (incomingHeader: Record<string, unknown> | undefined, colabMsgId: unknown) => {
+        if (ws.readyState !== UndiciWebSocket.OPEN) return;
+        try {
+          ws.send(
+            JSON.stringify({
+              header: {
+                msg_id: crypto.randomUUID(),
+                msg_type: 'input_reply',
+                username: 'director-studio',
+                session: clientSessionId,
+                date: new Date().toISOString(),
+                version: '5.3',
+              },
+              parent_header: incomingHeader ?? {},
+              metadata: {},
+              channel: 'stdin',
+              buffers: [],
+              content: {
+                value: {
+                  type: 'colab_reply',
+                  colab_msg_id: colabMsgId,
+                },
+              },
+            }),
+          );
+        } catch {
+          // ignore send errors on closed socket
+        }
+      };
 
       const finish = (ok: boolean, customError?: string) => {
         if (settled) return;
@@ -1564,7 +1699,7 @@ export class ColabEngine {
               silent: false,
               store_history: false,
               user_expressions: {},
-              allow_stdin: false,
+              allow_stdin: true,
               stop_on_error: true,
             },
           }),
@@ -1577,12 +1712,35 @@ export class ColabEngine {
           const msg = JSON.parse(text) as {
             parent_header?: { msg_id?: string };
             msg_type?: string;
-            header?: { msg_type?: string };
+            header?: Record<string, unknown> & { msg_type?: string };
+            metadata?: Record<string, unknown>;
             content?: Record<string, unknown>;
           };
-          if (msg.parent_header?.msg_id !== msgId) return;
           const mType = msg.msg_type || msg.header?.msg_type;
           const content = msg.content ?? {};
+
+          // Intercept Colab DriveFS ephemeral credential handshake BEFORE parent_header filtering
+          if (mType === 'colab_request') {
+            const reqObj = content.request as Record<string, unknown> | undefined;
+            if (reqObj?.authType === 'dfs_ephemeral') {
+              const colabMsgId = msg.metadata?.colab_msg_id;
+              const dedupeKey = String(colabMsgId ?? 'dfs_ephemeral');
+              if (handledColabMsgIds.has(dedupeKey)) return;
+              handledColabMsgIds.add(dedupeKey);
+              void (async () => {
+                try {
+                  await options?.onColabDfsRequest?.();
+                } catch {
+                  // let python report mount failure cleanly
+                } finally {
+                  sendColabReplyFrame(msg.header, colabMsgId);
+                }
+              })();
+              return;
+            }
+          }
+
+          if (msg.parent_header?.msg_id !== msgId) return;
           if (mType === 'stream') {
             if (content.name === 'stderr') stderrParts.push(String(content.text ?? ''));
             else stdoutParts.push(String(content.text ?? ''));
@@ -1713,6 +1871,14 @@ export class ColabEngine {
     const dryData = JSON.parse(stripXssi(dryPost.text) || '{}') as Record<string, unknown>;
 
     if (typeof dryData.unauthorized_redirect_uri === 'string' && dryData.unauthorized_redirect_uri.trim()) {
+      const shimMounted = await this.trySilentDriveFsShimMount(session);
+      if (shimMounted) {
+        return this.upsertSession(endpoint, {
+          driveStatus: 'mounted',
+          driveAuthUrl: undefined,
+          driveError: undefined,
+        });
+      }
       const authUrl = dryData.unauthorized_redirect_uri.trim();
       return this.upsertSession(endpoint, {
         driveStatus: 'auth_required',
@@ -1721,41 +1887,165 @@ export class ColabEngine {
       });
     }
 
-    const applyPath = `/tun/m/credentials-propagation/${encodeURIComponent(endpoint)}?authtype=dfs_ephemeral&version=2&dryrun=false&propagate=true&record=false`;
-    const applyPost = await this.callColabTun(session.accountId, applyPath, {
-      method: 'POST',
-      headers: {
-        'x-goog-colab-token': xsrf,
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-      },
-      body: formBody,
-    });
-    if (!applyPost.ok) {
-      return this.upsertSession(endpoint, {
-        driveStatus: 'failed',
-        driveError: `Drive 凭据下发失败 (${applyPost.status})`,
+    const propagateCredentialsNow = async () => {
+      const freshGet = await this.callColabTun(session.accountId, dryPath);
+      const freshJson = JSON.parse(stripXssi(freshGet.text) || '{}') as Record<string, unknown>;
+      const activeXsrf = typeof freshJson.token === 'string' && freshJson.token ? freshJson.token : xsrf;
+      const applyPath = `/tun/m/credentials-propagation/${encodeURIComponent(endpoint)}?authtype=dfs_ephemeral&version=2&dryrun=false&propagate=true&record=false`;
+      const b2 = `----DirectorColabDrive${crypto.randomBytes(8).toString('hex')}`;
+      const body2 =
+        `--${b2}\r\n` +
+        `Content-Disposition: form-data; name="file_id"\r\n\r\nempty.ipynb\r\n` +
+        `--${b2}--\r\n`;
+      await this.callColabTun(session.accountId, applyPath, {
+        method: 'POST',
+        headers: {
+          'x-goog-colab-token': activeXsrf,
+          'Content-Type': `multipart/form-data; boundary=${b2}`,
+        },
+        body: body2,
       });
-    }
+    };
 
     const pyMount = [
-      'import os, subprocess, time',
+      'import os',
       'os.makedirs("/content/drive", exist_ok=True)',
       'if not os.path.isdir("/content/drive/MyDrive"):',
-      '    try:',
-      '        from google.colab import drive',
-      '        drive.mount("/content/drive", force_remount=False)',
-      '    except Exception as e:',
-      '        pass',
+      '    from google.colab import drive as _colab_drive',
+      '    _colab_drive.mount("/content/drive", force_remount=False)',
+      'if os.path.isdir("/content/drive/My Drive") and not os.path.exists("/content/drive/MyDrive"):',
+      '    try: os.symlink("/content/drive/My Drive", "/content/drive/MyDrive")',
+      '    except Exception: pass',
       'print("DRIVE_MOUNTED=" + str(os.path.isdir("/content/drive/MyDrive")))',
     ].join('\n');
 
-    const execRes = await this.executePythonOnColab(endpoint, pyMount, 90);
-    const mounted = execRes.stdout.includes('DRIVE_MOUNTED=True');
+    const execRes = await this.executePythonOnColab(endpoint, pyMount, 110, {
+      onColabDfsRequest: propagateCredentialsNow,
+    });
+    let mounted = execRes.stdout.includes('DRIVE_MOUNTED=True');
+    if (!mounted) {
+      mounted = await this.trySilentDriveFsShimMount(session);
+    }
     return this.upsertSession(endpoint, {
       driveStatus: mounted ? 'mounted' : 'failed',
       driveAuthUrl: undefined,
       driveError: mounted ? undefined : execRes.error || execRes.stderr.slice(0, 180) || '未检测到 /content/drive/MyDrive',
     });
+  }
+
+  /**
+   * Zero-browser headless DriveFS mount via a local GCE-metadata shim on 127.0.0.1 inside the Colab VM.
+   * Exchanges the Drive-scoped refresh_token locally on the host and sends ONLY a short-lived access_token
+   * (never refresh_token or client_secret) to the remote VM.
+   */
+  private async trySilentDriveFsShimMount(session: ColabRuntimeSession): Promise<boolean> {
+    try {
+      const candidates: Array<Record<string, unknown> | null> = [
+        await readJsonFile<Record<string, unknown> | null>(this.dfsCredentialPath(session.accountId), null),
+        await readJsonFile<Record<string, unknown> | null>(
+          path.join(os.homedir(), '.config', 'colab-cli', 'dfs_credentials.json'),
+          null,
+        ),
+        await readJsonFile<Record<string, unknown> | null>(this.credentialPath(session.accountId), null),
+      ];
+
+      let accessToken = '';
+      let expiresIn = 3500;
+      let userId = '';
+      let email = session.accountEmail || '';
+      let scopesStr = '';
+
+      for (const cand of candidates) {
+        if (!cand || typeof cand.refresh_token !== 'string' || typeof cand.client_id !== 'string') continue;
+        if (typeof cand.email === 'string' && session.accountEmail && cand.email.toLowerCase() !== session.accountEmail.toLowerCase()) {
+          continue;
+        }
+        try {
+          const ex = await this.exchangeRefreshToken({
+            type: 'authorized_user',
+            client_id: cand.client_id,
+            client_secret: typeof cand.client_secret === 'string' ? cand.client_secret : '',
+            refresh_token: cand.refresh_token,
+          });
+          const tiRes = await this.fetchRaw(
+            `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(ex.accessToken)}`,
+            { timeoutMs: 10_000 },
+          );
+          if (!tiRes.ok) continue;
+          const ti = JSON.parse(tiRes.text) as { scope?: string; sub?: string; email?: string };
+          const scopeList = (ti.scope || '').split(/\s+/);
+          if (!scopeList.includes('https://www.googleapis.com/auth/drive') || !ti.sub) continue;
+          accessToken = ex.accessToken;
+          expiresIn = ex.expiresInSec;
+          userId = typeof cand.user_id === 'string' && cand.user_id ? cand.user_id : ti.sub;
+          email = ti.email || email;
+          scopesStr = ti.scope || '';
+          break;
+        } catch {
+          // try next credential candidate
+        }
+      }
+
+      if (!accessToken || !userId) return false;
+
+      const shimPayloadB64 = Buffer.from(
+        JSON.stringify({
+          access_token: accessToken,
+          expires_in: expiresIn,
+          user_id: userId,
+          email,
+          scope: scopesStr,
+        }),
+        'utf-8',
+      ).toString('base64');
+
+      const pyShimMount = [
+        'import base64, http.server, json, os, socket, subprocess, sys, time',
+        'mp = "/content/drive"',
+        'def _in_mounts(target):',
+        '    try:',
+        '        with open("/proc/mounts") as f:',
+        '            return any(len(ln.split()) > 1 and ln.split()[1] == target for ln in f)',
+        '    except OSError:',
+        '        return False',
+        'if not os.path.isdir("/content/drive/MyDrive") and not os.path.isdir("/content/drive/My Drive"):',
+        `    cfg = json.loads(base64.b64decode(${JSON.stringify(shimPayloadB64)}).decode("utf-8"))`,
+        '    subprocess.run("pkill -9 -x drive; pkill -9 -f \\"[d]s_dfs_shim.py\\"", shell=True)',
+        '    time.sleep(0.8)',
+        '    subprocess.run("umount -f /content/drive 2>/dev/null; umount /content/drive 2>/dev/null", shell=True)',
+        '    if not _in_mounts(mp):',
+        '        subprocess.run("rm -rf /root/.config/Google/DriveFS /content/drive", shell=True)',
+        '    os.makedirs(mp, exist_ok=True)',
+        '    port = 8012',
+        '    for cand_p in range(8012, 8042):',
+        '        s = socket.socket()',
+        '        try:',
+        '            s.bind(("127.0.0.1", cand_p)); port = cand_p; s.close(); break',
+        '        except OSError: s.close()',
+        '    open("/tmp/ds_dfs_tok.json", "w").write(json.dumps(cfg))',
+        '    os.chmod("/tmp/ds_dfs_tok.json", 0o600)',
+        '    shim_code = """import http.server, json, os\nCFG = json.load(open("/tmp/ds_dfs_tok.json"))\nclass H(http.server.BaseHTTPRequestHandler):\n    def _s(self, b, c="text/plain"):\n        raw = b.encode()\n        self.send_response(200); self.send_header("Metadata-Flavor", "Google"); self.send_header("Content-Type", c); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)\n    def do_GET(self):\n        p = self.path.split("?")[0]\n        if p.endswith("/token"): self._s(json.dumps({"access_token": CFG["access_token"], "expires_in": CFG["expires_in"], "token_type": "Bearer", "scope": CFG["scope"]}), "application/json")\n        elif p.endswith("/user-id"): self._s(str(CFG["user_id"]))\n        elif p.endswith("/email"): self._s(CFG.get("email", ""))\n        elif p.endswith("/scopes"): self._s(CFG["scope"])\n        else: self.send_response(404); self.end_headers()\n    def log_message(self, *a): pass\nhttp.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["SHIM_PORT"])), H).serve_forever()\n"""',
+        '    open("/tmp/ds_dfs_shim.py", "w").write(shim_code)',
+        '    subprocess.Popen([sys.executable, "/tmp/ds_dfs_shim.py"], env=dict(os.environ, SHIM_PORT=str(port)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)',
+        '    time.sleep(0.8)',
+        '    feats = "crash_throttle_percentage:100,fuse_max_background:1000,max_read_qps:1000,max_write_qps:1000,max_operation_batch_size:15,max_parallel_push_task_instances:10,opendir_timeout_ms:60000,virtual_folders_omit_spaces:true,read_only_mode:false"',
+        '    prefs = "trusted_root_certs_file_path:/opt/google/drive/roots.pem,feature_flag_restart_seconds:129600,mount_point_path:/content/drive"',
+        '    cmd = ["/opt/google/drive/drive", "--features=" + feats, f"--metadata_server_auth_uri=127.0.0.1:{port}/computeMetadata/v1", "--preferences=" + prefs, mp]',
+        '    subprocess.Popen(cmd, stdout=open("/tmp/ds_drive.log", "w"), stderr=subprocess.STDOUT, start_new_session=True, env={"HOME": "/root", "FUSE_DEV_NAME": "/dev/fuse", "PATH": "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"})',
+        '    for _ in range(35):',
+        '        if os.path.isdir("/content/drive/My Drive") or os.path.isdir("/content/drive/MyDrive"): break',
+        '        time.sleep(1)',
+        'if os.path.isdir("/content/drive/My Drive") and not os.path.exists("/content/drive/MyDrive"):',
+        '    try: os.symlink("/content/drive/My Drive", "/content/drive/MyDrive")',
+        '    except Exception: pass',
+        'print("SHIM_MOUNTED=" + str(os.path.isdir("/content/drive/MyDrive")))',
+      ].join('\n');
+
+      const res = await this.executePythonOnColab(session.endpoint, pyShimMount, 60);
+      return res.stdout.includes('SHIM_MOUNTED=True');
+    } catch {
+      return false;
+    }
   }
 
   // ==========================================================================
@@ -1788,7 +2078,9 @@ export class ColabEngine {
           timeoutMs,
         });
 
-        if (res.status !== 404 && res.status !== 502) {
+        if (res.status === 404 && session.directProxy8188Supported !== true) {
+          await this.upsertSession(endpoint, { directProxy8188Supported: false });
+        } else if (res.status !== 502) {
           if (!session.directProxy8188Supported && res.ok) {
             await this.upsertSession(endpoint, { directProxy8188Supported: true });
           }
@@ -1808,6 +2100,7 @@ export class ColabEngine {
     }
 
     // 2. Reliable fallback: execute HTTP request against http://127.0.0.1:8188 via Colab Python kernel
+    const pyTimeoutSec = Math.max(6, Math.round(timeoutMs / 1000));
     const payloadB64 = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf-8').toString('base64') : '';
     const pyRelay = [
       'import base64, json, urllib.request, urllib.error',
@@ -1819,7 +2112,7 @@ export class ColabEngine {
       'if data is not None: headers["Content-Type"] = "application/json"',
       'req = urllib.request.Request(url, data=data, headers=headers, method=method)',
       'try:',
-      `    with urllib.request.urlopen(req, timeout=${Math.max(5, Math.round(timeoutMs / 1000))}) as resp:`,
+      `    with urllib.request.urlopen(req, timeout=${pyTimeoutSec}) as resp:`,
       '        raw = resp.read().decode("utf-8", errors="replace")',
       '        print("DS_COMFY_RESP " + json.dumps({"status": resp.status, "raw": raw}))',
       'except urllib.error.HTTPError as e:',
@@ -1832,7 +2125,7 @@ export class ColabEngine {
     const execRes = await this.executePythonOnColab(
       endpoint,
       pyRelay,
-      Math.max(15, Math.ceil(timeoutMs / 1000) + 10),
+      pyTimeoutSec + 25,
     );
     const markerLine = execRes.stdout
       .split(/\r?\n/)
@@ -1899,35 +2192,88 @@ export class ColabEngine {
     }
 
     const cfg = await this.getConfig();
-    const archivePath = `${cfg.driveRootPath.replace(/\/+$/, '')}/${cfg.capsuleArchiveName}`;
-    const modelsDir = `${cfg.driveRootPath.replace(/\/+$/, '')}/models`;
+    const rootDir = cfg.driveRootPath.replace(/\/+$/, '');
+    const archivePath = `${rootDir}/${cfg.capsuleArchiveName}`;
+    const modelsDir = `${rootDir}/models`;
     const port = cfg.comfyPort || 8188;
 
     const bootScript = [
-      'import os, subprocess, sys, tarfile, time, urllib.request',
-      'comfy_dir = "/content/ComfyUI"',
-      `archive_path = ${JSON.stringify(archivePath)}`,
-      `models_dir = ${JSON.stringify(modelsDir)}`,
-      'if not os.path.isfile(os.path.join(comfy_dir, "main.py")) and os.path.isfile(archive_path):',
-      '    os.makedirs("/content", exist_ok=True)',
-      '    with tarfile.open(archive_path, "r:*") as tf:',
+      'import glob, os, shutil, subprocess, sys, tarfile, time, urllib.request',
+      'from pathlib import Path',
+      'comfy_dir = Path("/content/ComfyUI")',
+      `root_dir = Path(${JSON.stringify(rootDir)})`,
+      `archive_path = Path(${JSON.stringify(archivePath)})`,
+      'py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"',
+      'wheelhouse_dir = next((p for p in (root_dir / f"wheelhouse_{py_tag}", root_dir / "wheelhouse_py313", root_dir / "wheelhouse_py312") if p.is_dir()), root_dir / f"wheelhouse_{py_tag}")',
+      `primary_models_dir = Path(${JSON.stringify(modelsDir)})`,
+      'if not (comfy_dir / "main.py").is_file() and archive_path.is_file():',
+      '    shutil.rmtree(comfy_dir, ignore_errors=True)',
+      '    with tarfile.open(str(archive_path), "r:*") as tf:',
       '        tf.extractall("/content")',
-      'if os.path.isdir(models_dir) and os.path.isdir(os.path.join(comfy_dir, "models")):',
-      '    for sub in os.listdir(models_dir):',
-      '        src = os.path.join(models_dir, sub)',
-      '        dst = os.path.join(comfy_dir, "models", sub)',
-      '        if os.path.isdir(src) and not os.path.islink(dst):',
-      '            if os.path.isdir(dst) and not os.listdir(dst):',
-      '                os.rmdir(dst)',
-      '            if not os.path.exists(dst):',
-      '                os.symlink(src, dst)',
-      'if not os.path.isfile(os.path.join(comfy_dir, "main.py")):',
-      '    print("BOOT_ERROR=ComfyUI main.py not found (check Drive capsule path)")',
+      'if not (comfy_dir / "main.py").is_file() and Path("/content/drive/MyDrive/ComfyUI/main.py").is_file():',
+      '    comfy_dir = Path("/content/drive/MyDrive/ComfyUI")',
+      'if not (comfy_dir / "main.py").is_file():',
+      '    shutil.rmtree(comfy_dir, ignore_errors=True)',
+      '    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", str(comfy_dir)], check=False, timeout=90)',
+      'if (comfy_dir / "main.py").is_file():',
+      '    uv_bin = shutil.which("uv")',
+      '    has_wh = wheelhouse_dir.is_dir() and any(wheelhouse_dir.glob("*.whl"))',
+      '    if has_wh:',
+      '        cmd_sage = [uv_bin, "pip", "install", "--system", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", "sageattention==1.0.6"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", "sageattention==1.0.6"]',
+      '        subprocess.run(cmd_sage, check=False, timeout=45)',
+      '    req_files = [comfy_dir / "requirements.txt"] + sorted((comfy_dir / "custom_nodes").glob("*/requirements.txt"))',
+      '    skip_p = ("torch", "torchvision", "torchaudio", "triton")',
+      '    filtered = []',
+      '    for rf in req_files:',
+      '        if not rf.is_file(): continue',
+      '        for raw in rf.read_text("utf-8", errors="ignore").splitlines():',
+      '            ln = raw.strip()',
+      '            if not ln or ln.startswith("#"): continue',
+      '            head = ln.split(";")[0].split("=")[0].split(">")[0].split("<")[0].split("[")[0].strip().lower()',
+      '            if head not in skip_p and ln not in filtered: filtered.append(ln)',
+      '    if filtered:',
+      '        rt = Path("/tmp/director_comfy_reqs.txt")',
+      '        rt.write_text("\\n".join(filtered) + "\\n", "utf-8")',
+      '        ok_off = False',
+      '        if has_wh:',
+      '            cmd_off = [uv_bin, "pip", "install", "--system", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "-r", str(rt)] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "-r", str(rt)]',
+      '            ok_off = subprocess.run(cmd_off, check=False, timeout=150).returncode == 0',
+      '        if not ok_off:',
+      '            cmd_on = [uv_bin, "pip", "install", "--system", "-q", "-r", str(rt)] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "-r", str(rt)]',
+      '            subprocess.run(cmd_on, check=False, timeout=180)',
+      '    for drv_m in (primary_models_dir, Path("/content/drive/MyDrive/AI_Workstation/ComfyUI/models"), Path("/content/drive/MyDrive/AI_Workstation/246_Advanced/models"), Path("/content/drive/MyDrive/ComfyUI/models"), Path("/content/drive/MyDrive/models")):',
+      '        if drv_m.is_dir():',
+      '            for sub in drv_m.iterdir():',
+      '                if not sub.is_dir(): continue',
+      '                dst_sub = comfy_dir / "models" / sub.name',
+      '                dst_sub.mkdir(parents=True, exist_ok=True)',
+      '                for item in sub.iterdir():',
+      '                    lp = dst_sub / item.name',
+      '                    if not lp.exists():',
+      '                        try: lp.symlink_to(item)',
+      '                        except Exception: pass',
+      'if not (comfy_dir / "main.py").is_file():',
+      '    print("BOOT_ERROR=ComfyUI main.py not found")',
       'else:',
+      '    compat_dir = comfy_dir / "custom_nodes" / "DirectorX2VAECompat"',
+      '    compat_dir.mkdir(parents=True, exist_ok=True)',
+      '    (compat_dir / "__init__.py").write_text("import threading\\n_L = threading.local()\\ntry:\\n import comfy.sd as _cs, comfy.ldm.minimax.vae as _mv\\n if not getattr(_cs.VAE.__init__, \\"_dx2\\", False):\\n  _o1 = _cs.VAE.__init__\\n  def _p1(s, *a, **k):\\n   _L.sd = a[0] if a else k.get(\\"sd\\")\\n   try: return _o1(s, *a, **k)\\n   finally: _L.sd = None\\n  _p1._dx2 = True; _cs.VAE.__init__ = _p1\\n if not getattr(_mv.MiniMaxH3VideoVAE.__init__, \\"_dx2\\", False):\\n  _o2 = _mv.MiniMaxH3VideoVAE.__init__\\n  def _p2(s, *a, **k):\\n   sd = getattr(_L, \\"sd\\", None)\\n   if isinstance(sd, dict) and len(a) < 2 and k.get(\\"out_ch\\", 3) == 3:\\n    w = sd.get(\\"decoder.proj_out.weight\\")\\n    if w is not None and hasattr(w, \\"shape\\") and len(w.shape) == 2 and int(w.shape[0]) > 3072 and int(w.shape[0]) % 1024 == 0: k[\\"out_ch\\"] = int(w.shape[0]) // 1024\\n   return _o2(s, *a, **k)\\n  _p2._dx2 = True; _mv.MiniMaxH3VideoVAE.__init__ = _p2\\nexcept Exception: pass\\nNODE_CLASS_MAPPINGS = {}\\nNODE_DISPLAY_NAME_MAPPINGS = {}\\n", "utf-8")',
+      `    launch_args = [sys.executable, "main.py", "--listen", "127.0.0.1", "--port", "${port}", "--disable-auto-launch", "--disable-mmap"]`,
+      '    try:',
+      '        import torch',
+      '        if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)) >= 60.0:',
+      '            launch_args.extend(["--highvram", "--fast"])',
+      '        from sageattention import sageattn',
+      '        _q = torch.zeros((1, 2, 64, 128), device="cuda", dtype=torch.bfloat16)',
+      '        _ = sageattn(_q, _q, _q, tensor_layout="HND", is_causal=False)',
+      '        torch.cuda.synchronize()',
+      '        launch_args.append("--use-sage-attention")',
+      '    except Exception:',
+      '        pass',
       '    log_fp = open("/tmp/director_comfy_8188.log", "a")',
-      `    subprocess.Popen([sys.executable, "main.py", "--listen", "127.0.0.1", "--port", "${port}", "--disable-auto-launch"], cwd=comfy_dir, stdout=log_fp, stderr=log_fp, start_new_session=True)`,
+      '    subprocess.Popen(launch_args, cwd=str(comfy_dir), stdout=log_fp, stderr=log_fp, start_new_session=True)',
       '    ready = False',
-      '    for _ in range(45):',
+      '    for _ in range(55):',
       '        time.sleep(2)',
       '        try:',
       `            urllib.request.urlopen("http://127.0.0.1:${port}/system_stats", timeout=3).read()`,
@@ -1935,10 +2281,13 @@ export class ColabEngine {
       '            break',
       '        except Exception:',
       '            pass',
+      '    if not ready and Path("/tmp/director_comfy_8188.log").is_file():',
+      '        tail = " | ".join(Path("/tmp/director_comfy_8188.log").read_text("utf-8", errors="ignore").splitlines()[-4:])[:220]',
+      '        print("BOOT_ERROR=ComfyUI timeout: " + tail)',
       '    print("BOOT_READY=" + str(ready))',
     ].join('\n');
 
-    const res = await this.executePythonOnColab(endpoint, bootScript, 140);
+    const res = await this.executePythonOnColab(endpoint, bootScript, 280);
     if (res.stdout.includes('BOOT_READY=True')) {
       await this.probeComfyUiOnRuntime(endpoint);
       return (await this.listSessions()).find((s) => s.endpoint === endpoint)!;

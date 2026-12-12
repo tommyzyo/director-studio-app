@@ -325,8 +325,64 @@ export function extractArtifactsFromComfyHistory(
         });
       }
     }
+
+    // Support OBVPM H3ResultPreview (`ui.h3_result`: `[{ clip: "proj/clip_00001.mp4", ... }]`)
+    const h3Res = nodeOut.h3_result;
+    if (Array.isArray(h3Res)) {
+      for (const item of h3Res) {
+        if (!item || typeof item !== 'object') continue;
+        const clipRel = typeof (item as Record<string, unknown>).clip === 'string'
+          ? String((item as Record<string, unknown>).clip).replace(/^\/+/, '')
+          : '';
+        if (!clipRel) continue;
+        const slashIdx = clipRel.lastIndexOf('/');
+        const subfolder = slashIdx >= 0 ? clipRel.slice(0, slashIdx) : '';
+        const filename = slashIdx >= 0 ? clipRel.slice(slashIdx + 1) : clipRel;
+        if (!filename) continue;
+        const qs = new URLSearchParams({ filename, subfolder, type: 'output' }).toString();
+        artifacts.push({
+          filename,
+          subfolder,
+          type: 'output',
+          mimeType: inferMimeFromFilename(filename),
+          viewUrl: `${viewBaseUrl}/view?${qs}`,
+        });
+      }
+    }
   }
   return artifacts;
+}
+
+export async function uploadImageToComfyNode(
+  backend: ComfyNodeBackendConfig,
+  localFilePath: string,
+  targetFilename?: string,
+): Promise<string> {
+  const base = await resolveEffectiveBaseUrl(backend);
+  const bytes = await fs.readFile(localFilePath);
+  const name = targetFilename || path.basename(localFilePath);
+  const boundary = `----DirectorComfyUpload${crypto.randomBytes(8).toString('hex')}`;
+  const head = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="image"; filename="${name}"\r\n` +
+      `Content-Type: ${inferMimeFromFilename(name)}\r\n\r\n`,
+    'utf-8',
+  );
+  const tail = Buffer.from(
+    `\r\n--${boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n--${boundary}--\r\n`,
+    'utf-8',
+  );
+  const res = await undiciFetch(`${base}/upload/image`, {
+    method: 'POST',
+    headers: buildHeaders(backend, { 'Content-Type': `multipart/form-data; boundary=${boundary}` }),
+    body: Buffer.concat([head, bytes, tail]),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) {
+    throw new Error(`上传图像至 ${backend.name} 失败 (HTTP ${res.status})`);
+  }
+  const parsed = (await res.json()) as { name?: string };
+  return parsed.name || name;
 }
 
 export async function executeWorkflowOnComfyNode(
