@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Send, Sparkles, XCircle } from 'lucide-react';
 import type { HostCapabilities, RequestsData, StudioRequestItem } from '../types';
 import { useI18n } from '../lib/i18n';
+import { CspSafeMediaThumb } from './CspSafeMediaThumb';
 
 interface RequestsViewProps {
   data: RequestsData | null;
@@ -175,12 +176,22 @@ export function RequestsView({
                     </div>
                   )}
 
+                  {(req.outputPath || req.outputUrl) && !expanded && (
+                    <CspSafeMediaThumb
+                      urlOrPath={req.outputPath || req.outputUrl}
+                      alt={`${req.id} preview`}
+                      style={{ maxWidth: 260 }}
+                    />
+                  )}
+
                   {expanded && (
                     <div className="ds-stack" style={{ gap: 8 }}>
-                      {req.outputUrl && (
-                        <div className="ds-thumb" style={{ maxWidth: 320 }}>
-                          <img src={req.outputUrl} alt={`${req.id} preview`} />
-                        </div>
+                      {(req.outputPath || req.outputUrl) && (
+                        <CspSafeMediaThumb
+                          urlOrPath={req.outputPath || req.outputUrl}
+                          alt={`${req.id} preview`}
+                          style={{ maxWidth: 380 }}
+                        />
                       )}
                       <pre className="ds-pre">{JSON.stringify(req, null, 2)}</pre>
                     </div>
