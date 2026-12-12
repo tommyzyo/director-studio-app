@@ -11,7 +11,6 @@ import {
 } from 'lucide-react';
 import type { HostCapabilities, TimelineData } from '../types';
 import { useI18n } from '../lib/i18n';
-import { CspSafeMediaThumb } from './CspSafeMediaThumb';
 
 interface TimelineReviewViewProps {
   data: TimelineData | null;
@@ -139,11 +138,13 @@ export function TimelineReviewView({
         <div className="ds-grid-cards">
           {shots.map((shot) => (
             <article key={shot.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
-              <CspSafeMediaThumb
-                urlOrPath={shot.previewUrl || shot.clipUrl}
-                alt={`Shot ${shot.index} ${shot.title}`}
-                kind="video"
-              />
+              <div className="ds-thumb">
+                {shot.previewUrl ? (
+                  <img src={shot.previewUrl} alt={`Shot ${shot.index} ${shot.title}`} />
+                ) : (
+                  <Video size={22} aria-hidden="true" />
+                )}
+              </div>
 
               <div className="ds-between">
                 <span className="ds-mono" style={{ fontWeight: 700 }}>

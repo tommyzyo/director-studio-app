@@ -50,19 +50,12 @@ export interface BridgeResponse<T = unknown> {
 
 export interface MediaPreviewPayload {
   dataUrl?: string;
-  chunkBase64?: string;
-  chunkIndex?: number;
-  totalChunks?: number;
   mimeType?: string;
   bytes?: number;
   error?: string;
 }
 
-const MAX_MEDIA_BYTES = 1_572_864; // 1.5 MiB external fetch cap
-// Antigravity's Go language_server truncates single MCP tool responses > ~100 KB ("The output was large..."),
-// stripping structuredContent. Keep single-shot inline preview binaries <= 48 KiB (~64 KB base64).
-const SAFE_INLINE_PREVIEW_BYTES = 48 * 1024;
-const HD_CHUNK_BASE64_CHARS = 48_000;
+const MAX_MEDIA_BYTES = 1_572_864; // 1.5 MiB
 const DEFAULT_TIMEOUT_MS = 30_000;
 const SSH_MAX_CONCURRENT = 3;
 const SSH_RETRY_DELAY_MS = 250;
@@ -594,10 +587,7 @@ export async function callStudio<T = unknown>(
   return handleDemoRequest(method, pathname, body) as BridgeResponse<T>;
 }
 
-export async function fetchMediaPreviewDataUrl(
-  mediaPathOrUrl: string,
-  options?: { hd?: boolean; chunkIndex?: number },
-): Promise<MediaPreviewPayload> {
+export async function fetchMediaPreviewDataUrl(mediaPathOrUrl: string): Promise<MediaPreviewPayload> {
   const trimmed = mediaPathOrUrl.trim();
   if (!trimmed) {
     return { error: 'Empty media path or URL' };
@@ -623,16 +613,9 @@ export async function fetchMediaPreviewDataUrl(
     return { dataUrl: trimmed, mimeType, bytes };
   }
 
-  // Local workspace file preview (supports both clean relative `workspace/...` refs that avoid
-  // host `.gemini` argument guardrails, and absolute paths scoped strictly under plugin data dir)
-  const isRelativeWorkspaceRef =
-    trimmed.startsWith('workspace/') || trimmed.startsWith('./workspace/');
-  const localCandidate = trimmed.startsWith('file://')
-    ? fileURLToPath(trimmed)
-    : isRelativeWorkspaceRef
-      ? path.resolve(getDataDir(), trimmed)
-      : trimmed;
-  if ((isRelativeWorkspaceRef || path.isAbsolute(localCandidate)) && !trimmed.startsWith('/api/')) {
+  // Local workspace file preview (scoped strictly under plugin data directory)
+  const localCandidate = trimmed.startsWith('file://') ? fileURLToPath(trimmed) : trimmed;
+  if (path.isAbsolute(localCandidate) && !trimmed.startsWith('/api/')) {
     const allowedRoot = path.resolve(getDataDir());
     const resolved = path.resolve(localCandidate);
     if (resolved.startsWith(`${allowedRoot}${path.sep}`)) {
@@ -646,8 +629,7 @@ export async function fetchMediaPreviewDataUrl(
           return { error: `Preview is not an image or video (${mimeType})` };
         }
 
-        // Small image files (<= 48 KiB) fit in a single MCP tool response without host truncation
-        if (!options?.hd && isImage && stat.size <= SAFE_INLINE_PREVIEW_BYTES) {
+        if (isImage && stat.size <= MAX_MEDIA_BYTES) {
           const buf = await fs.readFile(resolved);
           return {
             dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
@@ -656,82 +638,47 @@ export async function fetchMediaPreviewDataUrl(
           };
         }
 
+        // Auto-downscale high-res 4MP/8K images or extract video poster frame into <= 1.5 MiB JPEG cache
         const thumbsDir = path.join(allowedRoot, 'workspace', '.thumbs');
         await fs.mkdir(thumbsDir, { recursive: true, mode: 0o700 });
-        const modeTag = options?.hd ? 'hd1440' : 'card600';
         const cacheKey = crypto
           .createHash('sha1')
-          .update(`${modeTag}:${resolved}:${stat.size}:${stat.mtimeMs}`)
+          .update(`${resolved}:${stat.size}:${stat.mtimeMs}`)
           .digest('hex')
           .slice(0, 16);
         const thumbPath = path.join(thumbsDir, `${cacheKey}.jpg`);
 
         if (!fsSync.existsSync(thumbPath)) {
-          const tiers = options?.hd
-            ? [{ maxDim: 1440, quality: 78, ffmpegQ: '3' }]
-            : [
-                { maxDim: 640, quality: 55, ffmpegQ: '7' },
-                { maxDim: 480, quality: 45, ffmpegQ: '10' },
-                { maxDim: 360, quality: 38, ffmpegQ: '14' },
-              ];
-
-          for (const tier of tiers) {
-            let generated = false;
-            if (isImage && process.platform === 'darwin') {
-              try {
-                await execFileAsync('sips', [
-                  '-Z',
-                  String(tier.maxDim),
-                  '-s',
-                  'format',
-                  'jpeg',
-                  '-s',
-                  'formatOptions',
-                  String(tier.quality),
-                  resolved,
-                  '--out',
-                  thumbPath,
-                ]);
-                generated = fsSync.existsSync(thumbPath);
-              } catch {
-                generated = false;
-              }
+          let generated = false;
+          if (isImage && process.platform === 'darwin') {
+            try {
+              await execFileAsync('sips', ['-Z', '960', '-s', 'format', 'jpeg', '-s', 'formatOptions', '80', resolved, '--out', thumbPath]);
+              generated = fsSync.existsSync(thumbPath);
+            } catch {
+              generated = false;
             }
-            if (!generated) {
-              await execFileAsync('ffmpeg', [
-                '-y',
-                '-i',
-                resolved,
-                '-frames:v',
-                '1',
-                '-vf',
-                `scale='min(${tier.maxDim},iw)':-2`,
-                '-q:v',
-                tier.ffmpegQ,
-                thumbPath,
-              ]);
-            }
-            if (options?.hd) break;
-            const st = await fs.stat(thumbPath);
-            if (st.size <= SAFE_INLINE_PREVIEW_BYTES) break;
+          }
+          if (!generated) {
+            await execFileAsync('ffmpeg', [
+              '-y',
+              '-i',
+              resolved,
+              '-frames:v',
+              '1',
+              '-vf',
+              "scale='min(960,iw)':-2",
+              '-q:v',
+              '4',
+              thumbPath,
+            ]);
           }
         }
 
-        const thumbBuf = await fs.readFile(thumbPath);
-        if (options?.hd) {
-          const fullB64 = thumbBuf.toString('base64');
-          const totalChunks = Math.max(1, Math.ceil(fullB64.length / HD_CHUNK_BASE64_CHARS));
-          const idx = Math.max(0, Math.min(totalChunks - 1, options.chunkIndex ?? 0));
-          const chunkBase64 = fullB64.slice(idx * HD_CHUNK_BASE64_CHARS, (idx + 1) * HD_CHUNK_BASE64_CHARS);
-          return {
-            chunkBase64,
-            chunkIndex: idx,
-            totalChunks,
-            mimeType: 'image/jpeg',
-            bytes: thumbBuf.byteLength,
-          };
+        const thumbStat = await fs.stat(thumbPath);
+        if (thumbStat.size > MAX_MEDIA_BYTES) {
+          return { error: `Downscaled preview still exceeds 1.5 MiB (${thumbStat.size} bytes)` };
         }
-
+        const thumbBuf = await fs.readFile(thumbPath);
         return {
           dataUrl: `data:image/jpeg;base64,${thumbBuf.toString('base64')}`,
           mimeType: 'image/jpeg',

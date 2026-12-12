@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { registerAgentStudioTools } from './agent-tools.js';
+import { closeAllComfySshTunnels } from './backends/comfyui-client.js';
 import { APP_VERSION, registerStudioTools } from './tools.js';
 
 export function createStudioServer(): McpServer {
@@ -41,7 +42,16 @@ const isMainModule =
   safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
+  const cleanExit = () => {
+    closeAllComfySshTunnels();
+    process.exit(0);
+  };
+  process.once('SIGTERM', cleanExit);
+  process.once('SIGINT', cleanExit);
+  process.stdin.once('close', cleanExit);
+
   startStdioServer().catch((err) => {
+    closeAllComfySshTunnels();
     console.error('[director-studio-app] Fatal server error:', err);
     process.exit(1);
   });

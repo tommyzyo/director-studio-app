@@ -13,7 +13,6 @@ import {
 } from 'lucide-react';
 import type { AssetsData, HostCapabilities, MediaPreviewResult } from '../types';
 import { useI18n } from '../lib/i18n';
-import { CspSafeMediaThumb } from './CspSafeMediaThumb';
 
 interface AssetsRefPacksViewProps {
   data: AssetsData | null;
@@ -43,7 +42,7 @@ export function AssetsRefPacksView({
   const [query, setQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
-  const [openTriggers, setOpenTriggers] = useState<Record<string, number>>({});
+  const [previews, setPreviews] = useState<Record<string, string>>({});
   const [newAssetName, setNewAssetName] = useState('');
   const [newAssetKind, setNewAssetKind] = useState<'image' | 'video' | 'audio' | 'ref'>('image');
 
@@ -73,8 +72,16 @@ export function AssetsRefPacksView({
     setSelectedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handlePreview = (id: string) => {
-    setOpenTriggers((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  const handlePreview = async (id: string, urlOrPath?: string) => {
+    if (!urlOrPath) return;
+    if (urlOrPath.startsWith('data:')) {
+      setPreviews((prev) => ({ ...prev, [id]: urlOrPath }));
+      return;
+    }
+    const res = await onPreviewMedia(urlOrPath);
+    if (res.dataUrl) {
+      setPreviews((prev) => ({ ...prev, [id]: res.dataUrl! }));
+    }
   };
 
   const handleAttachSelected = async () => {
@@ -190,15 +197,20 @@ export function AssetsRefPacksView({
           ) : (
             <div className="ds-grid-cards">
               {filteredAssets.map((asset) => {
+                const previewSrc = previews[asset.id] || (asset.url?.startsWith('data:') ? asset.url : undefined);
                 const checked = Boolean(selectedIds[asset.id]);
                 return (
                   <article key={asset.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
-                    <CspSafeMediaThumb
-                      urlOrPath={asset.path || asset.url}
-                      alt={asset.name}
-                      kind={asset.kind}
-                      externalOpenTrigger={openTriggers[asset.id]}
-                    />
+                    <div className="ds-thumb">
+                      {previewSrc ? (
+                        <img src={previewSrc} alt={asset.name} />
+                      ) : (
+                        <div className="ds-stack" style={{ alignItems: 'center', gap: 4 }}>
+                          <ImageIcon size={22} aria-hidden="true" />
+                          <span className="ds-mono" style={{ fontSize: 11 }}>{asset.kind.toUpperCase()}</span>
+                        </div>
+                      )}
+                    </div>
 
                     <div className="ds-between">
                       <label className="ds-row" style={{ cursor: 'pointer', minWidth: 0, flex: 1 }}>
@@ -227,10 +239,10 @@ export function AssetsRefPacksView({
                         type="button"
                         className="ds-btn"
                         disabled={!asset.url && !asset.path}
-                        onClick={() => handlePreview(asset.id)}
+                        onClick={() => handlePreview(asset.id, asset.url || asset.path)}
                       >
                         <Eye size={13} aria-hidden="true" />
-                        <span>{t('大图预览', 'Lightbox')}</span>
+                        <span>{t('预览', 'Preview')}</span>
                       </button>
                       <button
                         type="button"
@@ -263,10 +275,9 @@ export function AssetsRefPacksView({
             {refpacks.map((rp) => (
               <article key={rp.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
                 {rp.previewUrl && (
-                  <CspSafeMediaThumb
-                    urlOrPath={rp.previewUrl}
-                    alt={`${rp.character} ${rp.state}`}
-                  />
+                  <div className="ds-thumb">
+                    <img src={rp.previewUrl} alt={`${rp.character} ${rp.state}`} />
+                  </div>
                 )}
                 <div className="ds-between">
                   <strong style={{ fontSize: 13 }}>{rp.name}</strong>

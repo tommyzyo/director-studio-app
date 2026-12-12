@@ -4,7 +4,6 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
 import type {
   AssetsData,
   ComputeData,
@@ -624,25 +623,6 @@ class StudioTransportClient {
     }
     window.open(url, '_blank', 'noopener,noreferrer');
     return { ok: true };
-  }
-
-  async openLocalFileInAuxPane(absPath: string): Promise<{ ok: boolean }> {
-    if (!this.state.isMcpApp || !this.app || !absPath.startsWith('/')) {
-      return { ok: false };
-    }
-    try {
-      const uri = `file://${encodeURI(absPath)}`;
-      const res = await this.app.request(
-        {
-          method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri },
-        } as unknown as Parameters<App['request']>[0],
-        z.object({ isError: z.boolean().optional() }).passthrough(),
-      );
-      return { ok: !res.isError };
-    } catch {
-      return { ok: false };
-    }
   }
 }
 

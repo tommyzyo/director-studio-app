@@ -214,7 +214,6 @@ export interface StudioRequestItem {
   createdAt: string;
   updatedAt?: string;
   outputUrl?: string;
-  outputPath?: string;
   error?: string;
   payload?: Record<string, unknown>;
 }

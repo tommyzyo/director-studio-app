@@ -74,6 +74,19 @@ interface ActiveSshTunnel {
 
 const activeTunnels = new Map<string, ActiveSshTunnel>();
 
+export function closeAllComfySshTunnels(): void {
+  for (const entry of activeTunnels.values()) {
+    try {
+      entry.proc.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+  activeTunnels.clear();
+}
+
+process.once('exit', closeAllComfySshTunnels);
+
 async function allocateFreeLocalPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -144,7 +157,7 @@ async function resolveEffectiveBaseUrl(backend: ComfyNodeBackendConfig): Promise
       `127.0.0.1:${localPort}:${remoteHost}:${remotePort}`,
       tunnel.target.trim(),
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    { stdio: 'ignore' },
   );
   proc.unref();
 
