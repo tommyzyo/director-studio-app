@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Send, Sparkles, XCircle } from 'lucide-react';
+import { ChevronDown, ChevronRight, Cloud, ExternalLink, Play, Send, Sparkles, Volume2, XCircle } from 'lucide-react';
 import type { HostCapabilities, RequestsData, StudioRequestItem } from '../types';
 import { useI18n } from '../lib/i18n';
 
@@ -8,6 +8,7 @@ interface RequestsViewProps {
   capabilities: HostCapabilities;
   focusId?: string;
   onCancel: (id: string, kind?: 'request' | 'task') => Promise<void>;
+  onOpenResource: (target: { id?: string; url?: string; localPath?: string; label?: string }) => Promise<void>;
   onSendAgentMessage: (text: string) => Promise<void>;
   onUpdateAgentContext: (text: string) => Promise<void>;
 }
@@ -26,6 +27,7 @@ export function RequestsView({
   capabilities,
   focusId,
   onCancel,
+  onOpenResource,
   onSendAgentMessage,
   onUpdateAgentContext,
 }: RequestsViewProps) {
@@ -128,9 +130,45 @@ export function RequestsView({
                       <span className="ds-badge" data-tone={statusTone(req.status)}>{req.status.toUpperCase()}</span>
                       <span className="ds-badge">{req.product}</span>
                       {req.model && <span className="ds-badge">{req.model}</span>}
+                      {req.storageLocation === 'google_drive' && (
+                        <span className="ds-badge" data-tone="info" title={req.drivePath || 'Google Drive'}>
+                          <Cloud size={11} aria-hidden="true" style={{ marginRight: 3 }} />
+                          Google Drive
+                        </span>
+                      )}
                     </div>
 
                     <div className="ds-row">
+                      {(req.openUrl || req.outputPath) && req.status === 'succeeded' && (
+                        <button
+                          type="button"
+                          className="ds-btn ds-btn-lime"
+                          style={{ minBlockSize: 30 }}
+                          onClick={() =>
+                            void onOpenResource({
+                              id: req.id,
+                              url: req.openUrl,
+                              localPath: req.outputPath,
+                              label: req.id,
+                            })
+                          }
+                        >
+                          {req.modality === 'video' || req.product.includes('obvpm') ? (
+                            <Play size={13} aria-hidden="true" />
+                          ) : req.modality === 'audio' ? (
+                            <Volume2 size={13} aria-hidden="true" />
+                          ) : (
+                            <ExternalLink size={13} aria-hidden="true" />
+                          )}
+                          <span>
+                            {req.storageLocation === 'google_drive' || req.openUrl?.includes('drive.google.com')
+                              ? req.modality === 'video' || req.modality === 'audio' || req.product.includes('obvpm')
+                                ? t('云端 Drive 播放', 'Play in Google Drive')
+                                : t('打开云端 Drive', 'Open in Google Drive')
+                              : t('打开本地文件', 'Open Local File')}
+                          </span>
+                        </button>
+                      )}
                       {typeof req.progress === 'number' && req.status === 'running' && (
                         <span className="ds-badge ds-mono" data-tone="lime">{req.progress}%</span>
                       )}
@@ -176,7 +214,42 @@ export function RequestsView({
                   )}
 
                   {!expanded && req.outputUrl?.startsWith('data:image/') && (
-                    <div className="ds-thumb" style={{ maxWidth: 240 }}>
+                    <div
+                      className="ds-thumb"
+                      role={req.openUrl || req.outputPath ? 'button' : undefined}
+                      tabIndex={req.openUrl || req.outputPath ? 0 : undefined}
+                      title={
+                        req.storageLocation === 'google_drive'
+                          ? t('点击在 Google Drive 打开云端原文件 / 在线播放', 'Click to open / play in Google Drive')
+                          : t('点击打开本地原文件', 'Click to open local file')
+                      }
+                      style={{
+                        maxWidth: 240,
+                        cursor: req.openUrl || req.outputPath ? 'pointer' : undefined,
+                        position: 'relative',
+                      }}
+                      onClick={() => {
+                        if (req.openUrl || req.outputPath) {
+                          void onOpenResource({
+                            id: req.id,
+                            url: req.openUrl,
+                            localPath: req.outputPath,
+                            label: req.id,
+                          });
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if ((e.key === 'Enter' || e.key === ' ') && (req.openUrl || req.outputPath)) {
+                          e.preventDefault();
+                          void onOpenResource({
+                            id: req.id,
+                            url: req.openUrl,
+                            localPath: req.outputPath,
+                            label: req.id,
+                          });
+                        }
+                      }}
+                    >
                       <img src={req.outputUrl} alt={`${req.id} preview`} />
                     </div>
                   )}
@@ -184,7 +257,23 @@ export function RequestsView({
                   {expanded && (
                     <div className="ds-stack" style={{ gap: 8 }}>
                       {req.outputUrl && (
-                        <div className="ds-thumb" style={{ maxWidth: 360 }}>
+                        <div
+                          className="ds-thumb"
+                          style={{
+                            maxWidth: 360,
+                            cursor: req.openUrl || req.outputPath ? 'pointer' : undefined,
+                          }}
+                          onClick={() => {
+                            if (req.openUrl || req.outputPath) {
+                              void onOpenResource({
+                                id: req.id,
+                                url: req.openUrl,
+                                localPath: req.outputPath,
+                                label: req.id,
+                              });
+                            }
+                          }}
+                        >
                           <img src={req.outputUrl} alt={`${req.id} preview`} />
                         </div>
                       )}

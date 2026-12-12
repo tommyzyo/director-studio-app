@@ -2,8 +2,10 @@ import { useState } from 'react';
 import {
   CheckSquare,
   Clapperboard,
+  Cloud,
   Film,
   MessageSquarePlus,
+  Play,
   Send,
   Sparkles,
   Square,
@@ -16,6 +18,7 @@ interface TimelineReviewViewProps {
   data: TimelineData | null;
   capabilities: HostCapabilities;
   onAction: (action: string, payload?: Record<string, unknown>) => Promise<void>;
+  onOpenResource: (target: { id?: string; url?: string; localPath?: string; label?: string }) => Promise<void>;
   onSendAgentMessage: (text: string) => Promise<void>;
 }
 
@@ -31,6 +34,7 @@ export function TimelineReviewView({
   data,
   capabilities,
   onAction,
+  onOpenResource,
   onSendAgentMessage,
 }: TimelineReviewViewProps) {
   const { t } = useI18n();
@@ -136,62 +140,114 @@ export function TimelineReviewView({
         </div>
 
         <div className="ds-grid-cards">
-          {shots.map((shot) => (
-            <article key={shot.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
-              <div className="ds-thumb">
-                {shot.previewUrl ? (
-                  <img src={shot.previewUrl} alt={`Shot ${shot.index} ${shot.title}`} />
-                ) : (
-                  <Video size={22} aria-hidden="true" />
-                )}
-              </div>
-
-              <div className="ds-between">
-                <span className="ds-mono" style={{ fontWeight: 700 }}>
-                  #{shot.index} {shot.title}
-                </span>
-                <span className="ds-badge" data-tone={shotTone(shot.status)}>
-                  {shot.status.toUpperCase()}
-                </span>
-              </div>
-
-              <div className="ds-row">
-                <span className="ds-badge">{shot.durationSec}s</span>
-                <span className="ds-badge">{shot.mode.toUpperCase()}</span>
-                {typeof shot.score === 'number' && (
-                  <span className="ds-badge" data-tone={shot.score >= 88 ? 'ok' : 'warn'}>
-                    QC {shot.score}
-                  </span>
-                )}
-              </div>
-
-              {shot.camera && <div className="ds-muted ds-mono" style={{ fontSize: 11 }}>{shot.camera}</div>}
-              {shot.prompt && <div style={{ fontSize: 12, color: 'var(--text-2)' }}>{shot.prompt}</div>}
-              {shot.dialogue && (
-                <div className="ds-pre" style={{ maxHeight: 54 }}>
-                  "{shot.dialogue}"
+          {shots.map((shot) => {
+            const isDrive =
+              shot.storageLocation === 'google_drive' || Boolean(shot.openUrl?.includes('drive.google.com'));
+            const canPlay = Boolean(shot.openUrl || (shot.clipUrl && !shot.clipUrl.startsWith('data:')) || shot.clipPath);
+            const openShot = () => {
+              if (!canPlay) return;
+              void onOpenResource({
+                id: shot.id,
+                url: shot.openUrl || (!shot.clipUrl?.startsWith('data:') ? shot.clipUrl : undefined),
+                localPath: shot.clipPath,
+                label: `#${shot.index} ${shot.title}`,
+              });
+            };
+            return (
+              <article key={shot.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
+                <div
+                  className="ds-thumb"
+                  role={canPlay ? 'button' : undefined}
+                  tabIndex={canPlay ? 0 : undefined}
+                  title={
+                    isDrive
+                      ? t('点击在 Google Drive 在线播放云端镜头', 'Click to play shot in Google Drive')
+                      : canPlay
+                        ? t('点击播放本地镜头原片', 'Click to play local shot')
+                        : undefined
+                  }
+                  style={{ cursor: canPlay ? 'pointer' : undefined, position: 'relative' }}
+                  onClick={openShot}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && canPlay) {
+                      e.preventDefault();
+                      openShot();
+                    }
+                  }}
+                >
+                  {shot.previewUrl ? (
+                    <img src={shot.previewUrl} alt={`Shot ${shot.index} ${shot.title}`} />
+                  ) : (
+                    <Video size={22} aria-hidden="true" />
+                  )}
                 </div>
-              )}
 
-              <div className="ds-row">
-                <button
-                  type="button"
-                  className="ds-btn"
-                  onClick={() => onAction('film_generate_clip', { projectId: activeProjectId, shotId: shot.id })}
-                >
-                  <Sparkles size={13} aria-hidden="true" />
-                  <span>{t('生成片段', 'Generate Clip')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ds-btn"
-                  onClick={() => onAction('film_upscale', { projectId: activeProjectId, shotId: shot.id })}
-                >
-                  <span>{t('2K 精修', 'Upscale 2K')}</span>
-                </button>
-              </div>
-            </article>
-          ))}
+                <div className="ds-between">
+                  <span className="ds-mono" style={{ fontWeight: 700 }}>
+                    #{shot.index} {shot.title}
+                  </span>
+                  <div className="ds-row" style={{ gap: 4 }}>
+                    {isDrive && (
+                      <span className="ds-badge" data-tone="info" title={shot.drivePath || 'Google Drive'}>
+                        <Cloud size={11} aria-hidden="true" style={{ marginRight: 2 }} />
+                        Drive
+                      </span>
+                    )}
+                    <span className="ds-badge" data-tone={shotTone(shot.status)}>
+                      {shot.status.toUpperCase()}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="ds-row">
+                  <span className="ds-badge">{shot.durationSec}s</span>
+                  <span className="ds-badge">{shot.mode.toUpperCase()}</span>
+                  {typeof shot.score === 'number' && (
+                    <span className="ds-badge" data-tone={shot.score >= 88 ? 'ok' : 'warn'}>
+                      QC {shot.score}
+                    </span>
+                  )}
+                </div>
+
+                {shot.camera && <div className="ds-muted ds-mono" style={{ fontSize: 11 }}>{shot.camera}</div>}
+                {shot.prompt && <div style={{ fontSize: 12, color: 'var(--text-2)' }}>{shot.prompt}</div>}
+                {shot.dialogue && (
+                  <div className="ds-pre" style={{ maxHeight: 54 }}>
+                    "{shot.dialogue}"
+                  </div>
+                )}
+
+                <div className="ds-row">
+                  {canPlay && (
+                    <button
+                      type="button"
+                      className="ds-btn ds-btn-lime"
+                      style={{ minBlockSize: 30 }}
+                      onClick={openShot}
+                    >
+                      <Play size={13} aria-hidden="true" />
+                      <span>{isDrive ? t('Drive 播放', 'Play Drive') : t('播放原片', 'Play Clip')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ds-btn"
+                    onClick={() => onAction('film_generate_clip', { projectId: activeProjectId, shotId: shot.id })}
+                  >
+                    <Sparkles size={13} aria-hidden="true" />
+                    <span>{t('生成片段', 'Generate Clip')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ds-btn"
+                    onClick={() => onAction('film_upscale', { projectId: activeProjectId, shotId: shot.id })}
+                  >
+                    <span>{t('2K 精修', 'Upscale 2K')}</span>
+                  </button>
+                </div>
+              </article>
+            );
+          })}
         </div>
       </section>
 

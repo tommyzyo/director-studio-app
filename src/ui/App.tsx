@@ -230,6 +230,20 @@ function StudioCockpit() {
     }
   };
 
+  const handleOpenResource = async (target: { id?: string; url?: string; localPath?: string; label?: string }) => {
+    const res = await transport.openResource(target);
+    if (!res.ok) {
+      showToast(res.error || t('无法打开该资源', 'Failed to open resource'), 'err');
+      return;
+    }
+    const isDrive = (target.url || res.openedTarget || '').includes('drive.google.com');
+    showToast(
+      isDrive
+        ? t(`已在浏览器打开 Google Drive 云端文件${target.label ? `: ${target.label}` : ''}`, `Opened in Google Drive${target.label ? `: ${target.label}` : ''}`)
+        : t(`已打开本地资源${target.label ? `: ${target.label}` : ''}`, `Opened local file${target.label ? `: ${target.label}` : ''}`),
+    );
+  };
+
   const handleComputeAction = async (
     action: string,
     payload: Record<string, unknown> = {},
@@ -414,6 +428,7 @@ function StudioCockpit() {
             capabilities={tState.capabilities}
             focusId={tState.launch.focusId}
             onCancel={handleCancelRequest}
+            onOpenResource={handleOpenResource}
             onSendAgentMessage={handleSendAgentMessage}
             onUpdateAgentContext={handleUpdateAgentContext}
           />
@@ -424,6 +439,7 @@ function StudioCockpit() {
             data={assets}
             capabilities={tState.capabilities}
             onAction={handleAssetAction}
+            onOpenResource={handleOpenResource}
             onPreviewMedia={async (urlOrPath) => {
               try {
                 const res = await transport.callTool<{ dataUrl?: string; error?: string }>('app_studio_media_preview', {
@@ -452,6 +468,7 @@ function StudioCockpit() {
             data={timeline}
             capabilities={tState.capabilities}
             onAction={handleTimelineAction}
+            onOpenResource={handleOpenResource}
             onSendAgentMessage={handleSendAgentMessage}
           />
         )}

@@ -206,6 +206,7 @@ export interface StudioRequestItem {
   id: string;
   product: string;
   model?: string;
+  modality?: 'image' | 'video' | 'audio';
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   prompt?: string;
   progress?: number;
@@ -213,7 +214,13 @@ export interface StudioRequestItem {
   backendLabel?: string;
   createdAt: string;
   updatedAt?: string;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
   outputUrl?: string;
+  outputPath?: string;
   error?: string;
   payload?: Record<string, unknown>;
 }
@@ -240,6 +247,11 @@ export interface AssetItem {
   kind: 'image' | 'video' | 'audio' | 'ref' | 'other';
   mimeType?: string;
   sizeBytes?: number;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
   url?: string;
   path?: string;
   tags?: string[];
@@ -256,6 +268,10 @@ export interface RefPackItem {
   state: string;
   status: 'ready' | 'building' | 'draft' | 'archived';
   imageCount: number;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
   previewUrl?: string;
   anchorPrompt?: string;
   updatedAt: string;
@@ -300,13 +316,19 @@ export interface TimelineShot {
   index: number;
   title: string;
   mode: 'obvpm' | 'film' | 'vlog';
+  relation?: string;
   status: 'draft' | 'generating' | 'generated' | 'upscaled' | 'approved' | 'needs_revision';
   durationSec: number;
   camera?: string;
   prompt?: string;
   dialogue?: string;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
   previewUrl?: string;
   clipUrl?: string;
+  clipPath?: string;
   score?: number;
 }
 

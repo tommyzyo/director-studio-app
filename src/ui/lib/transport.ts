@@ -617,12 +617,54 @@ class StudioTransportClient {
     if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
       return { ok: false, error: 'Invalid URL' };
     }
-    if (this.state.isMcpApp && this.app && this.state.capabilities.openLinks) {
-      const res = await this.app.openLink({ url });
-      return { ok: !res.isError, error: res.isError ? 'Host denied link' : undefined };
+    if (this.state.isMcpApp && this.app) {
+      if (this.state.capabilities.openLinks) {
+        const res = await this.app.openLink({ url });
+        if (!res.isError) return { ok: true };
+      }
+      try {
+        await this.callTool('app_studio_assets', { action: 'open_resource', url });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Host denied link' };
+      }
     }
     window.open(url, '_blank', 'noopener,noreferrer');
     return { ok: true };
+  }
+
+  async openResource(target: {
+    id?: string;
+    url?: string;
+    localPath?: string;
+  }): Promise<{ ok: boolean; openedTarget?: string; error?: string }> {
+    const cleanUrl =
+      target.url && (target.url.startsWith('https://') || target.url.startsWith('http://'))
+        ? target.url
+        : undefined;
+
+    if (this.state.isMcpApp && this.app) {
+      try {
+        const res = await this.callTool<{ ok?: boolean; openedTarget?: string }>('app_studio_assets', {
+          action: 'open_resource',
+          ...(target.id ? { id: target.id } : {}),
+          ...(cleanUrl ? { url: cleanUrl } : {}),
+          ...(target.localPath ? { localPath: target.localPath } : {}),
+        });
+        return { ok: true, openedTarget: res.openedTarget || cleanUrl || target.localPath };
+      } catch (err) {
+        if (cleanUrl) {
+          return this.openExternalLink(cleanUrl);
+        }
+        return { ok: false, error: err instanceof Error ? err.message : 'Unable to open resource' };
+      }
+    }
+
+    if (cleanUrl) {
+      window.open(cleanUrl, '_blank', 'noopener,noreferrer');
+      return { ok: true, openedTarget: cleanUrl };
+    }
+    return { ok: false, error: 'No cloud URL available in browser sandbox mode' };
   }
 }
 

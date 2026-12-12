@@ -1,14 +1,18 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
+  ExternalLink,
   Eye,
   FolderPlus,
   HardDrive,
   Image as ImageIcon,
+  Play,
   Search,
   Sparkles,
   Trash2,
   Users,
+  Volume2,
   Wand2,
 } from 'lucide-react';
 import type { AssetsData, HostCapabilities, MediaPreviewResult } from '../types';
@@ -18,6 +22,7 @@ interface AssetsRefPacksViewProps {
   data: AssetsData | null;
   capabilities: HostCapabilities;
   onAction: (action: string, payload?: Record<string, unknown>) => Promise<void>;
+  onOpenResource: (target: { id?: string; url?: string; localPath?: string; label?: string }) => Promise<void>;
   onPreviewMedia: (urlOrPath: string) => Promise<MediaPreviewResult>;
   onAttachSelectedToAgent: (summaryText: string) => Promise<void>;
 }
@@ -34,6 +39,7 @@ export function AssetsRefPacksView({
   data,
   capabilities,
   onAction,
+  onOpenResource,
   onPreviewMedia,
   onAttachSelectedToAgent,
 }: AssetsRefPacksViewProps) {
@@ -223,20 +229,57 @@ export function AssetsRefPacksView({
               {filteredAssets.map((asset) => {
                 const previewSrc = previews[asset.id] || (asset.url?.startsWith('data:') ? asset.url : undefined);
                 const checked = Boolean(selectedIds[asset.id]);
+                const isDrive =
+                  asset.storageLocation === 'google_drive' || Boolean(asset.openUrl?.includes('drive.google.com'));
+                const canOpen = Boolean(asset.openUrl || asset.path || (asset.url && !asset.url.startsWith('data:')));
+                const openTarget = () => {
+                  if (canOpen) {
+                    void onOpenResource({
+                      id: asset.id,
+                      url: asset.openUrl || (!asset.url?.startsWith('data:') ? asset.url : undefined),
+                      localPath: asset.path,
+                      label: asset.name,
+                    });
+                  } else if (previewSrc) {
+                    openZoomModal(asset.name, previewSrc);
+                  }
+                };
                 return (
                   <article key={asset.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
                     <div
                       className="ds-thumb"
-                      style={{ cursor: previewSrc ? 'zoom-in' : undefined }}
-                      onClick={() => {
-                        if (previewSrc) openZoomModal(asset.name, previewSrc);
+                      role={canOpen || previewSrc ? 'button' : undefined}
+                      tabIndex={canOpen || previewSrc ? 0 : undefined}
+                      title={
+                        isDrive
+                          ? t('点击在 Google Drive 打开云端原文件 / 在线播放音视频', 'Click to open / play in Google Drive')
+                          : canOpen
+                            ? t('点击打开本地原文件', 'Click to open local file')
+                            : undefined
+                      }
+                      style={{
+                        cursor: canOpen ? 'pointer' : previewSrc ? 'zoom-in' : undefined,
+                        position: 'relative',
+                      }}
+                      onClick={openTarget}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openTarget();
+                        }
                       }}
                     >
                       {previewSrc ? (
                         <img src={previewSrc} alt={asset.name} />
                       ) : (
                         <div className="ds-stack" style={{ alignItems: 'center', gap: 4 }}>
-                          <ImageIcon size={22} aria-hidden="true" />
+                          {asset.kind === 'video' ? (
+                            <Play size={22} aria-hidden="true" />
+                          ) : asset.kind === 'audio' ? (
+                            <Volume2 size={22} aria-hidden="true" />
+                          ) : (
+                            <ImageIcon size={22} aria-hidden="true" />
+                          )}
                           <span className="ds-mono" style={{ fontSize: 11 }}>{asset.kind.toUpperCase()}</span>
                         </div>
                       )}
@@ -253,7 +296,15 @@ export function AssetsRefPacksView({
                           {asset.name}
                         </span>
                       </label>
-                      <span className="ds-badge">{formatBytes(asset.sizeBytes)}</span>
+                      <div className="ds-row" style={{ gap: 4 }}>
+                        {isDrive && (
+                          <span className="ds-badge" data-tone="info" title={asset.drivePath || 'Google Drive'}>
+                            <Cloud size={11} aria-hidden="true" style={{ marginRight: 2 }} />
+                            Drive
+                          </span>
+                        )}
+                        <span className="ds-badge">{formatBytes(asset.sizeBytes)}</span>
+                      </div>
                     </div>
 
                     {asset.tags && asset.tags.length > 0 && (
@@ -264,16 +315,44 @@ export function AssetsRefPacksView({
                       </div>
                     )}
 
-                    <div className="ds-between">
-                      <button
-                        type="button"
-                        className="ds-btn"
-                        disabled={!asset.url && !asset.path}
-                        onClick={() => handlePreview(asset.id, asset.name, previewSrc || asset.url || asset.path)}
-                      >
-                        <Eye size={13} aria-hidden="true" />
-                        <span>{t('预览', 'Preview')}</span>
-                      </button>
+                    <div className="ds-between" style={{ gap: 6 }}>
+                      <div className="ds-row" style={{ gap: 6 }}>
+                        {canOpen && (
+                          <button
+                            type="button"
+                            className="ds-btn ds-btn-lime"
+                            style={{ minBlockSize: 30 }}
+                            onClick={openTarget}
+                          >
+                            {asset.kind === 'video' ? (
+                              <Play size={13} aria-hidden="true" />
+                            ) : asset.kind === 'audio' ? (
+                              <Volume2 size={13} aria-hidden="true" />
+                            ) : (
+                              <ExternalLink size={13} aria-hidden="true" />
+                            )}
+                            <span>
+                              {isDrive
+                                ? asset.kind === 'video' || asset.kind === 'audio'
+                                  ? t('Drive 播放', 'Play Drive')
+                                  : t('打开 Drive', 'Open Drive')
+                                : asset.kind === 'video' || asset.kind === 'audio'
+                                  ? t('播放', 'Play')
+                                  : t('打开', 'Open')}
+                            </span>
+                          </button>
+                        )}
+                        {previewSrc && (
+                          <button
+                            type="button"
+                            className="ds-btn"
+                            title={t('放大本地缓存预览图', 'Zoom cached thumbnail')}
+                            onClick={() => handlePreview(asset.id, asset.name, previewSrc)}
+                          >
+                            <Eye size={13} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                       <button
                         type="button"
                         className="ds-btn ds-btn-danger"
@@ -305,18 +384,34 @@ export function AssetsRefPacksView({
             {refpacks.map((rp) => (
               <article key={rp.id} className="ds-subcard ds-stack" style={{ gap: 8 }}>
                 {rp.previewUrl && (
-                  <div className="ds-thumb">
+                  <div
+                    className="ds-thumb"
+                    style={{ cursor: rp.openUrl ? 'pointer' : undefined }}
+                    onClick={() => {
+                      if (rp.openUrl) {
+                        void onOpenResource({ id: rp.id, url: rp.openUrl, label: rp.name });
+                      }
+                    }}
+                  >
                     <img src={rp.previewUrl} alt={`${rp.character} ${rp.state}`} />
                   </div>
                 )}
                 <div className="ds-between">
                   <strong style={{ fontSize: 13 }}>{rp.name}</strong>
-                  <span
-                    className="ds-badge"
-                    data-tone={rp.status === 'ready' ? 'ok' : rp.status === 'building' ? 'warn' : undefined}
-                  >
-                    {rp.status.toUpperCase()}
-                  </span>
+                  <div className="ds-row" style={{ gap: 4 }}>
+                    {(rp.storageLocation === 'google_drive' || rp.openUrl?.includes('drive.google.com')) && (
+                      <span className="ds-badge" data-tone="info">
+                        <Cloud size={11} aria-hidden="true" style={{ marginRight: 2 }} />
+                        Drive
+                      </span>
+                    )}
+                    <span
+                      className="ds-badge"
+                      data-tone={rp.status === 'ready' ? 'ok' : rp.status === 'building' ? 'warn' : undefined}
+                    >
+                      {rp.status.toUpperCase()}
+                    </span>
+                  </div>
                 </div>
                 <div className="ds-muted" style={{ fontSize: 12 }}>
                   {rp.character} · {rp.state} · {rp.imageCount} {t('张参考图', 'refs')}
@@ -324,16 +419,28 @@ export function AssetsRefPacksView({
                 {rp.anchorPrompt && (
                   <div className="ds-pre" style={{ maxHeight: 72 }}>{rp.anchorPrompt}</div>
                 )}
-                {rp.status !== 'ready' && (
-                  <button
-                    type="button"
-                    className="ds-btn"
-                    onClick={() => onAction('refpacks_action', { op: 'mark_ready', refpackId: rp.id })}
-                  >
-                    <CheckCircle2 size={13} aria-hidden="true" />
-                    <span>{t('标记为就绪', 'Mark Ready')}</span>
-                  </button>
-                )}
+                <div className="ds-row">
+                  {rp.openUrl && (
+                    <button
+                      type="button"
+                      className="ds-btn"
+                      onClick={() => void onOpenResource({ id: rp.id, url: rp.openUrl, label: rp.name })}
+                    >
+                      <ExternalLink size={13} aria-hidden="true" />
+                      <span>{t('在 Google Drive 查看', 'Open in Google Drive')}</span>
+                    </button>
+                  )}
+                  {rp.status !== 'ready' && (
+                    <button
+                      type="button"
+                      className="ds-btn"
+                      onClick={() => onAction('refpacks_action', { op: 'mark_ready', refpackId: rp.id })}
+                    >
+                      <CheckCircle2 size={13} aria-hidden="true" />
+                      <span>{t('标记为就绪', 'Mark Ready')}</span>
+                    </button>
+                  )}
+                </div>
               </article>
             ))}
           </div>
@@ -388,6 +495,16 @@ export function AssetsRefPacksView({
               <Trash2 size={13} aria-hidden="true" />
               <span>{t('清理临时缓存', 'Clean Temp Cache')}</span>
             </button>
+          </div>
+
+          <div className="ds-subcard ds-row" style={{ gap: 8, fontSize: 12.5 }}>
+            <Cloud size={15} aria-hidden="true" />
+            <span>
+              {t(
+                'Colab 云端直存已开启：云端生成的原图、音视频与 OBVPM .mctx 母带直接保存在默认登录账号挂载的 Google Drive 中，本机仅存 ~25KB 轻量预览缩略图；点击任意资源卡片即可打开 Google Drive 在线播放。',
+                'Colab Google Drive Direct Storage active: cloud images, audio/video, and OBVPM .mctx masters remain on your mounted Google Drive while local disk stores only ~25KB preview thumbnails. Click any item to play in Google Drive.',
+              )}
+            </span>
           </div>
 
           {storage ? (

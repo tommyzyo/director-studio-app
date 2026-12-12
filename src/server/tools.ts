@@ -1884,8 +1884,22 @@ export function registerStudioTools(server: McpServer): void {
       title: 'Studio Assets & RefPacks',
       description: 'List or mutate workspace assets, character RefPacks, LoRAs, and storage cache.',
       inputSchema: {
-        action: z.enum(['list', 'upload', 'update', 'delete', 'scan_loras', 'refpacks_action', 'cache_cleanup']).optional(),
+        action: z
+          .enum([
+            'list',
+            'upload',
+            'update',
+            'delete',
+            'scan_loras',
+            'refpacks_action',
+            'cache_cleanup',
+            'open_resource',
+          ])
+          .optional(),
         id: z.string().optional(),
+        url: z.string().optional(),
+        localPath: z.string().optional(),
+        dryRun: z.boolean().optional(),
         refpackId: z.string().optional(),
         op: z.string().optional(),
         name: z.string().optional(),
@@ -1958,7 +1972,28 @@ export function registerStudioTools(server: McpServer): void {
               await studioWorkspace.cleanupCache();
               return okResult('Storage cache cleaned.', await studioWorkspace.listAssetsData(undefined, { includeInlinePreviews: true }));
             }
+            case 'open_resource': {
+              const opened = await studioWorkspace.openResource({
+                id: args.id,
+                url: args.url ?? (typeof payload.url === 'string' ? payload.url : undefined),
+                localPath: args.localPath ?? (typeof payload.localPath === 'string' ? payload.localPath : undefined),
+                dryRun: args.dryRun ?? Boolean(payload.dryRun),
+              });
+              return okResult(`Opened resource: ${opened.openedTarget}`, opened);
+            }
           }
+        }
+
+        if (action === 'open_resource') {
+          const targetUrl = args.url ?? (typeof payload.url === 'string' ? payload.url : '');
+          if (targetUrl) {
+            const opened = await studioWorkspace.openResource({
+              url: targetUrl,
+              dryRun: args.dryRun ?? Boolean(payload.dryRun),
+            });
+            return okResult(`Opened resource: ${opened.openedTarget}`, opened);
+          }
+          return okResult('Demo open_resource noop.', { ok: true, openedTarget: args.id || 'demo', targetKind: 'cloud_url', dryRun: true });
         }
 
         switch (action) {

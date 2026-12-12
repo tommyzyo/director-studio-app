@@ -46,7 +46,14 @@ export interface ComfyExecutionArtifact {
   filename: string;
   subfolder: string;
   type: string;
+  storageLocation?: 'google_drive' | 'local';
   localPath?: string;
+  thumbPath?: string;
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
+  sizeBytes?: number;
   mimeType: string;
   viewUrl: string;
 }
@@ -57,7 +64,14 @@ export interface ComfyExecutionResult {
   backendName: string;
   status: 'succeeded' | 'failed';
   artifacts: ComfyExecutionArtifact[];
+  primaryStorageLocation?: 'google_drive' | 'local';
   primaryOutputPath?: string;
+  primaryThumbPath?: string;
+  primaryOpenUrl?: string;
+  primaryDriveFileId?: string;
+  primaryDrivePath?: string;
+  primaryAccountEmail?: string;
+  primarySizeBytes?: number;
   primaryViewUrl?: string;
   rawOutputs?: Record<string, unknown>;
   error?: string;
@@ -455,6 +469,9 @@ export async function executeWorkflowOnComfyNode(
                 const localFile = path.join(outDir, `${promptId.slice(0, 8)}_${path.basename(art.filename)}`);
                 await fs.writeFile(localFile, buf);
                 art.localPath = localFile;
+                art.storageLocation = 'local';
+                art.openUrl = localFile;
+                art.sizeBytes = buf.byteLength;
               }
             } catch {
               // keep remote viewUrl even if local cache write fails
@@ -469,7 +486,10 @@ export async function executeWorkflowOnComfyNode(
           backendName: backend.name,
           status: 'succeeded',
           artifacts,
+          primaryStorageLocation: 'local',
           primaryOutputPath: artifacts[0]?.localPath,
+          primaryOpenUrl: artifacts[0]?.openUrl || artifacts[0]?.localPath || artifacts[0]?.viewUrl,
+          primarySizeBytes: artifacts[0]?.sizeBytes,
           primaryViewUrl: artifacts[0]?.localPath || artifacts[0]?.viewUrl,
           rawOutputs: (entry.outputs as Record<string, unknown>) || {},
         };

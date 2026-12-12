@@ -692,30 +692,45 @@ export class BackendRegistry {
           }
 
           const artifacts = extractArtifactsFromComfyHistory(entry, 'colab://comfy');
-          const outDir = await ensurePrivateDir(path.join(resolvePluginDataDir(), 'workspace', 'outputs'), 0o700);
+          const thumbsDir = await ensurePrivateDir(path.join(resolvePluginDataDir(), 'workspace', '.thumbs'), 0o700);
           for (const art of artifacts) {
-            try {
-              const remoteRel = art.subfolder
-                ? `content/ComfyUI/output/${art.subfolder}/${art.filename}`
-                : `content/ComfyUI/output/${art.filename}`;
-              const bytes = await colabEngine.downloadFileFromColab(runtime.endpoint, remoteRel);
-              const localFile = path.join(outDir, `${promptId.slice(0, 8)}_${path.basename(art.filename)}`);
-              await fs.writeFile(localFile, bytes);
-              art.localPath = localFile;
-            } catch {
-              // ignore download warning if output is already synced directly on Google Drive
+            const relOut = art.subfolder ? `${art.subfolder}/${art.filename}` : art.filename;
+            const finalized = await colabEngine.finalizeColabArtifactOnDrive(runtime.endpoint, relOut, art.mimeType);
+            art.storageLocation = 'google_drive';
+            art.localPath = undefined;
+            art.openUrl = finalized.openUrl;
+            art.driveFileId = finalized.driveFileId;
+            art.drivePath = finalized.drivePath;
+            art.accountEmail = finalized.accountEmail;
+            art.sizeBytes = finalized.sizeBytes;
+            if (finalized.thumbBytes && finalized.thumbBytes.byteLength > 0) {
+              const safeStem = path
+                .basename(art.filename)
+                .replace(/\.[^.]+$/, '')
+                .replace(/[^A-Za-z0-9._-]+/g, '_');
+              const ext = art.mimeType === 'image/png' && finalized.thumbBytes[0] === 0x89 ? '.png' : '.jpg';
+              const thumbFile = path.join(thumbsDir, `colab_${promptId.slice(0, 8)}_${safeStem}${ext}`);
+              await fs.writeFile(thumbFile, finalized.thumbBytes);
+              art.thumbPath = thumbFile;
             }
           }
 
-          options?.onProgress?.(100, 'Colab 云端渲染完成');
+          options?.onProgress?.(100, 'Colab 云端渲染并直存 Google Drive 完成');
           return {
             promptId,
             backendId: 'colab-cloud',
             backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
             status: 'succeeded',
             artifacts,
-            primaryOutputPath: artifacts[0]?.localPath,
-            primaryViewUrl: artifacts[0]?.localPath || artifacts[0]?.viewUrl,
+            primaryStorageLocation: 'google_drive',
+            primaryOutputPath: undefined,
+            primaryThumbPath: artifacts[0]?.thumbPath,
+            primaryOpenUrl: artifacts[0]?.openUrl,
+            primaryDriveFileId: artifacts[0]?.driveFileId,
+            primaryDrivePath: artifacts[0]?.drivePath,
+            primaryAccountEmail: artifacts[0]?.accountEmail,
+            primarySizeBytes: artifacts[0]?.sizeBytes,
+            primaryViewUrl: artifacts[0]?.openUrl || artifacts[0]?.viewUrl,
             rawOutputs: (entry.outputs as Record<string, unknown>) || {},
           };
         }

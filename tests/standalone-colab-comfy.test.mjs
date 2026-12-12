@@ -59,6 +59,23 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
         return;
       }
 
+      if (u.pathname === '/drive/v3/files') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            files: [
+              {
+                id: 'drv-file-colab-001',
+                name: 'colab_frame_001.png',
+                size: '2221418',
+                webViewLink: 'https://drive.google.com/file/d/drv-file-colab-001/view',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
       if (u.pathname === '/tun/m/ccu-info') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -287,6 +304,7 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
     env.DIRECTOR_COLAB_BASE_URL = colabUrl;
     env.DIRECTOR_COLAB_TOKEN_URL = `${colabUrl}/oauth/token`;
     env.DIRECTOR_COLAB_USERINFO_URL = `${colabUrl}/oauth/userinfo`;
+    env.DIRECTOR_GOOGLE_DRIVE_API_URL = `${colabUrl}/drive/v3`;
 
     transport = new StdioClientTransport({
       command: process.execPath,
@@ -365,15 +383,33 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
     assert.equal(inferRes.structuredContent?.request?.status, 'succeeded');
     assert.equal(inferRes.structuredContent?.request?.backendId, 'colab-cloud');
     assert.equal(colabComfyPrompts.length, 1);
-    assert.ok(inferRes.structuredContent?.request?.outputPath, 'downloaded artifact must be saved locally');
+    assert.equal(inferRes.structuredContent?.request?.storageLocation, 'google_drive');
+    assert.equal(inferRes.structuredContent?.request?.outputPath, undefined, 'Colab media must stay on Google Drive without full local download');
+    assert.ok(inferRes.structuredContent?.request?.thumbPath, 'local disk must store lightweight preview thumbnail');
+    assert.equal(
+      inferRes.structuredContent?.request?.openUrl,
+      'https://drive.google.com/file/d/drv-file-colab-001/view?authuser=creator%40example.com',
+    );
 
-    // Verify local preview proxy serves the downloaded artifact as a CSP-safe data URL
+    // Verify local preview proxy serves the cached thumbnail as a CSP-safe data URL
     const preview = await client.callTool({
       name: 'app_studio_media_preview',
-      arguments: { urlOrPath: inferRes.structuredContent.request.outputPath },
+      arguments: { urlOrPath: inferRes.structuredContent.request.thumbPath },
     });
     assert.ok(!preview.isError);
     assert.ok(preview.structuredContent?.dataUrl?.startsWith('data:image/png;base64,'));
+
+    // Verify clicking the resource resolves the cloud Google Drive playback/viewer URL
+    const openCloud = await client.callTool({
+      name: 'app_studio_assets',
+      arguments: { action: 'open_resource', id: inferRes.structuredContent.request.id, dryRun: true },
+    });
+    assert.ok(!openCloud.isError);
+    assert.equal(openCloud.structuredContent?.targetKind, 'cloud_url');
+    assert.equal(
+      openCloud.structuredContent?.openedTarget,
+      'https://drive.google.com/file/d/drv-file-colab-001/view?authuser=creator%40example.com',
+    );
   });
 
   it('plugs in a generic local ComfyUI (:8188) backend dynamically and routes local_only jobs to it', async () => {
@@ -411,7 +447,16 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
     assert.ok(!localInfer.isError);
     assert.equal(localInfer.structuredContent?.request?.status, 'succeeded');
     assert.equal(localInfer.structuredContent?.request?.backendId, localBackend.id);
+    assert.equal(localInfer.structuredContent?.request?.storageLocation, 'local');
+    assert.ok(localInfer.structuredContent?.request?.outputPath, 'local ComfyUI output stays on local disk');
     assert.equal(localComfyPrompts.length, 1);
+
+    const openLocal = await client.callTool({
+      name: 'app_studio_assets',
+      arguments: { action: 'open_resource', id: localInfer.structuredContent.request.id, dryRun: true },
+    });
+    assert.ok(!openLocal.isError);
+    assert.equal(openLocal.structuredContent?.targetKind, 'local_file');
   });
 
   it('runs standalone RefPacks voice-isolation inspection and OBVPM AST timeline mutations', async () => {

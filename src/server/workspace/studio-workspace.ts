@@ -27,6 +27,7 @@ import {
 import { backendRegistry } from '../backends/backend-registry.js';
 import { inferMimeFromFilename } from '../backends/comfyui-client.js';
 import { callStudioAdapter } from '../bridge.js';
+import { colabEngine } from '../colab/colab-engine.js';
 import {
   normalizeRefPackSlots,
   snapFramesToH3Grid,
@@ -58,6 +59,13 @@ export interface WorkspaceRequestRecord {
   backendLabel?: string;
   workflowDigest?: string;
   seedUsed?: number;
+  modality?: 'image' | 'video' | 'audio';
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
+  thumbPath?: string;
   outputUrl?: string;
   outputPath?: string;
   error?: string;
@@ -73,6 +81,12 @@ export interface WorkspaceAssetRecord {
   kind: 'image' | 'video' | 'audio' | 'ref' | 'other';
   mimeType?: string;
   sizeBytes?: number;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
+  thumbPath?: string;
   url?: string;
   path?: string;
   tags?: string[];
@@ -94,6 +108,12 @@ export interface WorkspaceRefPackRecord {
   sourceAssets?: string[];
   slots?: RefPackSlotInput[];
   isSceneBundle?: boolean;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
+  thumbPath?: string;
   previewUrl?: string;
   anchorPrompt?: string;
   updatedAt: string;
@@ -124,6 +144,12 @@ export interface WorkspaceShotRecord {
   camera?: string;
   prompt?: string;
   dialogue?: string;
+  storageLocation?: 'google_drive' | 'local';
+  openUrl?: string;
+  driveFileId?: string;
+  drivePath?: string;
+  accountEmail?: string;
+  thumbPath?: string;
   previewUrl?: string;
   clipUrl?: string;
   clipPath?: string;
@@ -560,13 +586,31 @@ export class StudioWorkspace {
           (r.prompt ?? '').toLowerCase().includes(q),
       );
     }
-    const limited = list.slice(0, filters?.limit ?? 50);
+    const limited = list.slice(0, filters?.limit ?? 50).map((item) => {
+      const openUrl =
+        item.openUrl ||
+        (item.outputUrl?.startsWith('http://') || item.outputUrl?.startsWith('https://')
+          ? item.outputUrl
+          : item.outputPath);
+      const storageLocation =
+        item.storageLocation ||
+        (openUrl?.includes('drive.google.com')
+          ? 'google_drive'
+          : item.outputPath
+            ? 'local'
+            : undefined);
+      return {
+        ...item,
+        ...(openUrl ? { openUrl } : {}),
+        ...(storageLocation ? { storageLocation } : {}),
+      };
+    });
 
     if (options?.includeInlinePreviews) {
       let budgetChars = 68_000;
       const enriched: WorkspaceRequestRecord[] = [];
       for (const item of limited) {
-        const src = item.outputPath || item.outputUrl;
+        const src = item.thumbPath || item.outputPath || item.outputUrl;
         if (src && budgetChars > 4_000) {
           const inlineUrl = await this.buildInlineThumbDataUrl(src);
           if (inlineUrl && inlineUrl.length <= budgetChars) {
@@ -784,14 +828,24 @@ export class StudioWorkspace {
           });
         }
 
-        // Auto-register primary generated artifact in local My Assets
-        if (execRes.primaryOutputPath || execRes.primaryViewUrl) {
+        // Auto-register primary generated artifact in My Assets (Cloud Drive link + local thumb, or Local file)
+        if (execRes.primaryOutputPath || execRes.primaryOpenUrl || execRes.primaryViewUrl) {
           await this.uploadAsset({
             name: execRes.artifacts[0]?.filename || `${reqId}.${synth.modality === 'image' ? 'png' : 'mp4'}`,
             kind: synth.modality,
+            storageLocation: execRes.primaryStorageLocation,
+            openUrl: execRes.primaryOpenUrl,
+            driveFileId: execRes.primaryDriveFileId,
+            drivePath: execRes.primaryDrivePath,
+            accountEmail: execRes.primaryAccountEmail,
+            thumbPath: execRes.primaryThumbPath,
+            sizeBytes: execRes.primarySizeBytes,
             path: execRes.primaryOutputPath,
-            url: execRes.primaryViewUrl,
-            tags: [synth.targetName, backendId],
+            url: execRes.primaryOpenUrl || execRes.primaryViewUrl,
+            tags: [
+              synth.targetName,
+              execRes.primaryStorageLocation === 'google_drive' ? 'google-drive' : backendId,
+            ],
           }).catch(() => {});
         }
 
@@ -799,12 +853,23 @@ export class StudioWorkspace {
           ...initialReq,
           status: 'succeeded',
           progress: 100,
+          modality: synth.modality,
+          storageLocation: execRes.primaryStorageLocation,
+          openUrl: execRes.primaryOpenUrl || execRes.primaryOutputPath || execRes.primaryViewUrl,
+          driveFileId: execRes.primaryDriveFileId,
+          drivePath: execRes.primaryDrivePath,
+          accountEmail: execRes.primaryAccountEmail,
+          thumbPath: execRes.primaryThumbPath,
           outputPath: execRes.primaryOutputPath,
-          outputUrl: execRes.primaryViewUrl,
+          outputUrl: execRes.primaryThumbPath || execRes.primaryOutputPath || execRes.primaryViewUrl,
           result: {
             promptId: execRes.promptId,
             backendId: execRes.backendId,
             backendName: execRes.backendName,
+            storageLocation: execRes.primaryStorageLocation,
+            openUrl: execRes.primaryOpenUrl,
+            driveFileId: execRes.primaryDriveFileId,
+            drivePath: execRes.primaryDrivePath,
             artifacts: execRes.artifacts,
             ...(execRes.rawOutputs ? { rawOutputs: execRes.rawOutputs } : {}),
           },
@@ -856,14 +921,37 @@ export class StudioWorkspace {
       assets = assets.filter((a) => a.name.toLowerCase().includes(q));
     }
 
-    const totalBytes = assets.reduce((s, a) => s + (a.sizeBytes ?? 0), 0);
+    assets = assets.map((a) => {
+      const openUrl =
+        a.openUrl ||
+        (a.url?.startsWith('http://') || a.url?.startsWith('https://') ? a.url : a.path);
+      const storageLocation =
+        a.storageLocation ||
+        (openUrl?.includes('drive.google.com') ? 'google_drive' : a.path ? 'local' : undefined);
+      return {
+        ...a,
+        ...(openUrl ? { openUrl } : {}),
+        ...(storageLocation ? { storageLocation } : {}),
+      };
+    });
+
+    let enrichedRefpacks = refpacks.map((rp) => {
+      const openUrl =
+        rp.openUrl ||
+        (rp.previewUrl?.startsWith('http://') || rp.previewUrl?.startsWith('https://') ? rp.previewUrl : undefined);
+      return openUrl ? { ...rp, openUrl } : rp;
+    });
+
+    const totalBytes = assets
+      .filter((a) => a.storageLocation !== 'google_drive')
+      .reduce((s, a) => s + (a.sizeBytes ?? 0), 0);
     const usedGb = Number((totalBytes / 1024 ** 3).toFixed(2));
 
     if (options?.includeInlinePreviews) {
       let budgetChars = 68_000;
       const enriched: WorkspaceAssetRecord[] = [];
       for (const a of assets) {
-        const src = a.path || a.url;
+        const src = a.thumbPath || a.path || a.url;
         if (src && budgetChars > 4_000) {
           const inlineUrl = await this.buildInlineThumbDataUrl(src);
           if (inlineUrl && inlineUrl.length <= budgetChars) {
@@ -875,11 +963,26 @@ export class StudioWorkspace {
         enriched.push(a);
       }
       assets = enriched;
+
+      const nextRps: WorkspaceRefPackRecord[] = [];
+      for (const rp of enrichedRefpacks) {
+        const src = rp.thumbPath || rp.previewUrl;
+        if (src && budgetChars > 4_000) {
+          const inlineUrl = await this.buildInlineThumbDataUrl(src);
+          if (inlineUrl && inlineUrl.length <= budgetChars) {
+            budgetChars -= inlineUrl.length;
+            nextRps.push({ ...rp, previewUrl: inlineUrl });
+            continue;
+          }
+        }
+        nextRps.push(rp);
+      }
+      enrichedRefpacks = nextRps;
     }
 
     return {
       assets,
-      refpacks,
+      refpacks: enrichedRefpacks,
       loras,
       storage: {
         totalGb: 100,
@@ -893,6 +996,13 @@ export class StudioWorkspace {
   async uploadAsset(input: {
     name?: string;
     kind?: string;
+    storageLocation?: 'google_drive' | 'local';
+    openUrl?: string;
+    driveFileId?: string;
+    drivePath?: string;
+    accountEmail?: string;
+    thumbPath?: string;
+    sizeBytes?: number;
     url?: string;
     path?: string;
     base64?: string;
@@ -907,7 +1017,7 @@ export class StudioWorkspace {
       const id = `asset-${crypto.randomBytes(4).toString('hex')}`;
       const name = input.name?.trim() || `${id}.png`;
       let storedPath = input.path;
-      let sizeBytes: number | undefined;
+      let sizeBytes: number | undefined = input.sizeBytes;
 
       if (input.base64) {
         const mediaDir = await ensurePrivateDir(path.join(this.wsDir, 'media'), 0o700);
@@ -915,7 +1025,7 @@ export class StudioWorkspace {
         storedPath = path.join(mediaDir, `${id}_${path.basename(name)}`);
         await fs.writeFile(storedPath, buf);
         sizeBytes = buf.byteLength;
-      } else if (storedPath && fsSync.existsSync(storedPath)) {
+      } else if (!sizeBytes && storedPath && fsSync.existsSync(storedPath)) {
         const st = await fs.stat(storedPath).catch(() => null);
         sizeBytes = st?.size;
       }
@@ -927,12 +1037,29 @@ export class StudioWorkspace {
             ? 'ref'
             : 'image';
 
+      const resolvedOpenUrl =
+        input.openUrl ||
+        (input.url?.startsWith('http://') || input.url?.startsWith('https://') ? input.url : storedPath);
+      const resolvedStorage: 'google_drive' | 'local' | undefined =
+        input.storageLocation ||
+        (resolvedOpenUrl?.includes('drive.google.com')
+          ? 'google_drive'
+          : storedPath
+            ? 'local'
+            : undefined);
+
       const record: WorkspaceAssetRecord = {
         id,
         name,
         kind: normKind,
         mimeType: input.mimeType,
         sizeBytes,
+        ...(resolvedStorage ? { storageLocation: resolvedStorage } : {}),
+        ...(resolvedOpenUrl ? { openUrl: resolvedOpenUrl } : {}),
+        ...(input.driveFileId ? { driveFileId: input.driveFileId } : {}),
+        ...(input.drivePath ? { drivePath: input.drivePath } : {}),
+        ...(input.accountEmail ? { accountEmail: input.accountEmail } : {}),
+        ...(input.thumbPath ? { thumbPath: input.thumbPath } : {}),
         url: input.url || storedPath,
         path: storedPath,
         tags: input.tags ?? [],
@@ -1063,6 +1190,11 @@ export class StudioWorkspace {
       const sourcePath = typeof body.sourcePath === 'string' ? body.sourcePath.trim() : '';
       let gpuEncodeResult: Record<string, unknown> | undefined;
 
+      let rpStorageLocation: 'google_drive' | 'local' | undefined;
+      let rpOpenUrl: string | undefined;
+      let rpDriveFileId: string | undefined;
+      let rpAccountEmail: string | undefined;
+
       // Optional live GPU `.safetensors` RefPack encoding on active ComfyUI (Colab Cloud or Local ComfyUI)
       if (!isScene && body.encodeOnGpu === true && sourcePath && fsSync.existsSync(sourcePath)) {
         const target = await backendRegistry.resolveTargetBackend({
@@ -1103,10 +1235,21 @@ export class StudioWorkspace {
           if (execRes.status === 'failed') {
             throw new Error(execRes.error || `GPU 编码 RefPack (${filename}) 失败`);
           }
+          if (target.mode === 'colab') {
+            const lookedUp = await colabEngine.lookupDriveFileByName(undefined, filename).catch(() => ({}));
+            rpStorageLocation = 'google_drive';
+            rpDriveFileId = 'id' in lookedUp ? lookedUp.id : undefined;
+            rpAccountEmail = 'email' in lookedUp ? lookedUp.email : undefined;
+            rpOpenUrl = colabEngine.buildDriveOpenUrl(rpDriveFileId, filename, rpAccountEmail);
+          } else {
+            rpStorageLocation = 'local';
+          }
           gpuEncodeResult = {
             encodedOnBackend: execRes.backendId,
             backendName: execRes.backendName,
             promptId: execRes.promptId,
+            ...(rpOpenUrl ? { openUrl: rpOpenUrl } : {}),
+            ...(rpDriveFileId ? { driveFileId: rpDriveFileId } : {}),
           };
         }
       }
@@ -1134,6 +1277,10 @@ export class StudioWorkspace {
           imageCount: isScene ? (slots?.length ?? 0) : Math.max(1, sourceAssets.length),
           sourceAssets,
           ...(slots ? { slots, isSceneBundle: true } : {}),
+          ...(rpStorageLocation ? { storageLocation: rpStorageLocation } : {}),
+          ...(rpOpenUrl ? { openUrl: rpOpenUrl } : {}),
+          ...(rpDriveFileId ? { driveFileId: rpDriveFileId } : {}),
+          ...(rpAccountEmail ? { accountEmail: rpAccountEmail } : {}),
           previewUrl:
             typeof body.previewUrl === 'string'
               ? body.previewUrl
@@ -1245,13 +1392,33 @@ export class StudioWorkspace {
     const projects = await this.ensureProjectsLoaded();
     const active = (projectId ? projects.find((p) => p.id === projectId) : undefined) ?? projects[0];
     const br = branch && active.branches[branch] ? branch : active.activeBranch;
-    let shots = active.branches[br] ?? [];
+    let shots = (active.branches[br] ?? []).map((s) => {
+      const openUrl =
+        s.openUrl ||
+        (s.clipUrl?.startsWith('http://') || s.clipUrl?.startsWith('https://')
+          ? s.clipUrl
+          : s.clipPath && path.isAbsolute(s.clipPath)
+            ? s.clipPath
+            : undefined);
+      const storageLocation =
+        s.storageLocation ||
+        (openUrl?.includes('drive.google.com')
+          ? 'google_drive'
+          : s.clipPath && path.isAbsolute(s.clipPath)
+            ? 'local'
+            : undefined);
+      return {
+        ...s,
+        ...(openUrl ? { openUrl } : {}),
+        ...(storageLocation ? { storageLocation } : {}),
+      };
+    });
 
     if (options?.includeInlinePreviews && shots.length > 0) {
       let budgetChars = 68_000;
       const enriched: WorkspaceShotRecord[] = [];
       for (const s of shots) {
-        const src = s.previewUrl || s.clipPath;
+        const src = s.thumbPath || s.previewUrl || s.clipPath;
         if (src && budgetChars > 4_000) {
           const inlineUrl = await this.buildInlineThumbDataUrl(src);
           if (inlineUrl && inlineUrl.length <= budgetChars) {
@@ -1458,6 +1625,7 @@ export class StudioWorkspace {
           ? path.posix.basename(actualComfyRel)
           : `clip_${String(shotNumber).padStart(5, '0')}.mp4`;
         const comfyRel = actualComfyRel || `${proj.id}/${clipName}`;
+        const shotOpenUrl = request.openUrl || request.outputPath;
         const shotRecord: WorkspaceShotRecord = {
           id: input.shotId || comfyRel,
           index: shotNumber,
@@ -1472,10 +1640,16 @@ export class StudioWorkspace {
           camera: `${relation} · ${frames}f · mctx`,
           prompt: input.prompt,
           dialogue: input.dialogue,
+          ...(request.storageLocation ? { storageLocation: request.storageLocation } : {}),
+          ...(shotOpenUrl ? { openUrl: shotOpenUrl } : {}),
+          ...(request.driveFileId ? { driveFileId: request.driveFileId } : {}),
+          ...(request.drivePath ? { drivePath: request.drivePath } : {}),
+          ...(request.accountEmail ? { accountEmail: request.accountEmail } : {}),
+          ...(request.thumbPath ? { thumbPath: request.thumbPath } : {}),
           clipPath: request.outputPath || comfyRel,
           comfyRelPath: comfyRel,
-          clipUrl: request.outputUrl,
-          takes: [request.outputPath || comfyRel],
+          clipUrl: shotOpenUrl || request.outputUrl,
+          takes: [shotOpenUrl || request.outputPath || comfyRel],
           ...(measuredSeam ? { seamOverrides: { measuredSeam } } : {}),
         };
         if (idx >= 0) shots[idx] = shotRecord;
@@ -1814,6 +1988,120 @@ export class StudioWorkspace {
       ...(outputPath ? { outputPath } : {}),
       ...tl,
     };
+  }
+
+  /**
+   * Open a cloud Google Drive media link (`https://drive.google.com/file/d/.../view?authuser=...`)
+   * in the user's system browser for online video/audio/image playback, or open a local output file
+   * inside `resolvePluginDataDir()` in the system default media player.
+   */
+  async openResource(input: {
+    id?: string;
+    url?: string;
+    localPath?: string;
+    dryRun?: boolean;
+  }): Promise<{
+    ok: boolean;
+    openedTarget: string;
+    targetKind: 'cloud_url' | 'local_file';
+    dryRun?: boolean;
+  }> {
+    let candidate = input.url?.trim() || input.localPath?.trim() || '';
+
+    if (!candidate && input.id?.trim()) {
+      const targetId = input.id.trim();
+      const [reqs, assets, rps, projs] = await Promise.all([
+        readJsonFile<WorkspaceRequestRecord[]>(this.requestsPath, []),
+        readJsonFile<WorkspaceAssetRecord[]>(this.assetsPath, []),
+        readJsonFile<WorkspaceRefPackRecord[]>(this.refpacksPath, []),
+        this.ensureProjectsLoaded(),
+      ]);
+      const hitReq = reqs.find((r) => r.id === targetId);
+      const hitAsset = assets.find((a) => a.id === targetId);
+      const hitRp = rps.find((rp) => rp.id === targetId || rp.filename === targetId);
+      let hitShot: WorkspaceShotRecord | undefined;
+      for (const p of projs) {
+        for (const shots of Object.values(p.branches)) {
+          const found = shots.find((s) => s.id === targetId);
+          if (found) {
+            hitShot = found;
+            break;
+          }
+        }
+        if (hitShot) break;
+      }
+
+      candidate =
+        hitAsset?.openUrl ||
+        hitAsset?.path ||
+        (hitAsset?.url && !hitAsset.url.startsWith('data:') ? hitAsset.url : '') ||
+        hitReq?.openUrl ||
+        hitReq?.outputPath ||
+        (hitReq?.outputUrl && !hitReq.outputUrl.startsWith('data:') ? hitReq.outputUrl : '') ||
+        hitShot?.openUrl ||
+        (hitShot?.clipPath && path.isAbsolute(hitShot.clipPath) ? hitShot.clipPath : '') ||
+        hitRp?.openUrl ||
+        '';
+    }
+
+    if (!candidate) {
+      throw new Error('未找到可打开的云端 Google Drive 链接或本地文件路径。');
+    }
+
+    let targetKind: 'cloud_url' | 'local_file';
+    let finalTarget: string;
+
+    if (candidate.startsWith('https://') || candidate.startsWith('http://')) {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('仅支持打开 http/https 云端资源链接。');
+      }
+      targetKind = 'cloud_url';
+      finalTarget = parsed.toString();
+    } else {
+      const allowedRoot = path.resolve(resolvePluginDataDir());
+      const resolved = path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(allowedRoot, candidate);
+      if (!resolved.startsWith(`${allowedRoot}${path.sep}`)) {
+        throw new Error('安全策略拦截：仅允许打开插件工作区目录内的本地媒体文件。');
+      }
+      if (!fsSync.existsSync(resolved)) {
+        throw new Error(`本地媒体文件不存在: ${path.basename(resolved)}`);
+      }
+      targetKind = 'local_file';
+      finalTarget = resolved;
+    }
+
+    if (input.dryRun) {
+      return { ok: true, openedTarget: finalTarget, targetKind, dryRun: true };
+    }
+
+    if (process.platform === 'darwin') {
+      await execFileAsync('/usr/bin/open', [finalTarget]);
+    } else if (process.platform === 'win32') {
+      await execFileAsync('rundll32.exe', ['url.dll,FileProtocolHandler', finalTarget]);
+    } else {
+      await execFileAsync('xdg-open', [finalTarget]);
+    }
+
+    return { ok: true, openedTarget: finalTarget, targetKind };
+  }
+
+  /**
+   * Ensure a local cached preview thumbnail exists in `.thumbs/` for a local media file and return its path.
+   */
+  async ensureCachedThumbFile(localMediaPath: string): Promise<string | undefined> {
+    if (!localMediaPath || !fsSync.existsSync(localMediaPath)) return undefined;
+    const dataUrl = await this.buildInlineThumbDataUrl(localMediaPath);
+    if (!dataUrl || !dataUrl.startsWith('data:image/')) return undefined;
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return undefined;
+    const b64 = dataUrl.slice(commaIdx + 1);
+    const buf = Buffer.from(b64, 'base64');
+    const thumbsDir = await ensurePrivateDir(path.join(this.wsDir, '.thumbs'), 0o700);
+    const hash = crypto.createHash('sha1').update(localMediaPath).digest('hex').slice(0, 14);
+    const out = path.join(thumbsDir, `migrated_${hash}.jpg`);
+    await fs.writeFile(out, buf);
+    return out;
   }
 }
 
