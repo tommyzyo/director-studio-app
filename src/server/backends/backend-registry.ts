@@ -1001,14 +1001,41 @@ export class BackendRegistry {
     targetFilename?: string,
     colabAccountId?: string,
   ): Promise<string> {
-    const cleanName = (targetFilename || path.basename(localFilePath)).replace(/[^A-Za-z0-9._-]+/g, '_');
+    const cleanName = (targetFilename || path.posix.basename(localFilePath.replace(/\\/g, '/'))).replace(
+      /[^A-Za-z0-9._-]+/g,
+      '_',
+    );
     if (target.mode === 'comfyui') {
       return uploadImageToComfyNode(target.backend, localFilePath, cleanName);
     }
     const runtime = await colabEngine.pickActiveRuntime(colabAccountId);
     if (!runtime) {
-      throw new Error('当前没有运行中的 Colab GPU 实例可用于上传输入图像。');
+      throw new Error('当前没有运行中的 Colab GPU 实例可用于上传输入媒体。');
     }
+
+    // Zero-download Colab-internal staging when source file already resides on Colab / mounted Google Drive
+    if (localFilePath.startsWith('/content/') || localFilePath.startsWith('MyDrive/')) {
+      const colabSrc = localFilePath.startsWith('MyDrive/')
+        ? `/content/drive/${localFilePath}`
+        : localFilePath;
+      const pyStage = [
+        'import pathlib, shutil',
+        `src = pathlib.Path(${JSON.stringify(colabSrc)})`,
+        `dst = pathlib.Path("/content/ComfyUI/input") / ${JSON.stringify(cleanName)}`,
+        'dst.parent.mkdir(parents=True, exist_ok=True)',
+        'if not src.is_file():',
+        '    raise FileNotFoundError(f"Colab 源媒体不存在: {src}")',
+        'if src.resolve() != dst.resolve():',
+        '    shutil.copy2(str(src), str(dst))',
+        'print("STAGED_OK")',
+      ].join('\n');
+      const stRes = await colabEngine.executePythonOnColab(runtime.endpoint, pyStage, 60);
+      if (!stRes.stdout.includes('STAGED_OK')) {
+        throw new Error(`Colab 云盘素材拷贝至 input 目录失败: ${(stRes.error || stRes.stdout).slice(-200)}`);
+      }
+      return cleanName;
+    }
+
     const bytes = await fs.readFile(localFilePath);
     await colabEngine.uploadFileToColab(runtime.endpoint, `content/ComfyUI/input/${cleanName}`, bytes);
     return cleanName;

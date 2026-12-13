@@ -793,6 +793,7 @@ export function registerAgentStudioTools(server: McpServer): void {
         encodeOnGpu: z.boolean().optional(),
         referenceMegapixels: z.number().optional(),
         backendId: z.string().optional(),
+        colabAccountId: z.string().optional(),
         assetIds: z.array(z.string()).optional(),
         slots: z.array(REFPACK_SLOT_SCHEMA).optional(),
         prompt: z.string().optional(),
@@ -1108,6 +1109,7 @@ export function registerAgentStudioTools(server: McpServer): void {
           .optional(),
         compute: z.enum(['colab_tier', 'local_only', 'dry_run']).default('colab_tier'),
         backendId: z.string().optional(),
+        colabAccountId: z.string().optional(),
         keepWarm: z.boolean().default(true),
         wait: z.boolean().optional(),
       },
@@ -1127,6 +1129,7 @@ export function registerAgentStudioTools(server: McpServer): void {
         deliveryPreset: args.deliveryPreset,
         policy: args.compute,
         backendId: args.backendId,
+        colabAccountId: args.colabAccountId,
         keepWarm: args.keepWarm,
         wait: args.wait,
       });

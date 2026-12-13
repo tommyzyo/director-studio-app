@@ -2626,6 +2626,11 @@ export class ColabEngine {
       '    if not installed:',
       '        cmd = [uv_bin, "pip", "install", "--system", "-q", "--extra-index-url", "https://pypi.nvidia.com", "nvidia-vfx==0.2.0.0"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--extra-index-url", "https://pypi.nvidia.com", "nvidia-vfx==0.2.0.0"]',
       '        subprocess.run(cmd, check=True, timeout=180)',
+      'try:',
+      '    import urllib.request as _ur',
+      '    _ur.urlopen(_ur.Request("http://127.0.0.1:8188/free", data=b\'{"unload_models":true,"free_memory":true}\', headers={"Content-Type":"application/json"}, method="POST"), timeout=4).read()',
+      'except Exception:',
+      '    pass',
       '',
       'worker_code = """',
       'import json, os, pathlib, subprocess, sys, time',
@@ -2808,6 +2813,8 @@ export class ColabEngine {
     const sessions = (await this.listSessions()).filter((s) => s.status === 'running');
     if (sessions.length === 0) return null;
     if (preferredAccountId) {
+      const exactEndpoint = sessions.find((s) => s.endpoint === preferredAccountId);
+      if (exactEndpoint) return exactEndpoint;
       const match = sessions.find(
         (s) =>
           s.accountId === preferredAccountId ||

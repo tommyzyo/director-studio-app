@@ -847,21 +847,27 @@ export class StudioWorkspace {
             }
           }
           for (const key of ['image', 'audio', 'video', 'ref_audio', 'file']) {
+            if (typeof nInputs[key] === 'string' && (nInputs[key] as string).trim()) {
+              nInputs[key] = await this.resolveVideoSourceReference((nInputs[key] as string).trim());
+            }
+            const val = typeof nInputs[key] === 'string' ? (nInputs[key] as string) : '';
+            const isLocalExisting = Boolean(val && path.isAbsolute(val) && fsSync.existsSync(val));
+            const isColabDrivePath =
+              target.mode === 'colab' &&
+              ct !== 'LoadVideo' &&
+              (val.startsWith('/content/') || val.startsWith('MyDrive/'));
             if (
               (ct === 'LoadImage' ||
                 ct === 'LoadAudio' ||
                 ct === 'VHS_LoadVideo' ||
                 ct === 'LoadVideo' ||
                 ct === 'VoxCPM2UltimateClone') &&
-              typeof nInputs[key] === 'string' &&
-              path.isAbsolute(nInputs[key] as string) &&
-              fsSync.existsSync(nInputs[key] as string)
+              (isLocalExisting || isColabDrivePath)
             ) {
-              const localFile = nInputs[key] as string;
               const uploaded = await backendRegistry.uploadInputImage(
                 target,
-                localFile,
-                `ds_${reqId.slice(-6)}_${path.basename(localFile)}`,
+                val,
+                `ds_${reqId.slice(-6)}_${path.posix.basename(val.replace(/\\/g, '/'))}`,
                 input.colabAccountId,
               );
               nInputs[key] = uploaded;
@@ -1276,11 +1282,24 @@ export class StudioWorkspace {
       let rpAccountEmail: string | undefined;
 
       // Optional live GPU `.safetensors` RefPack encoding on active ComfyUI (image / audio / video motion)
-      const sourcePaths: string[] = Array.isArray(body.sourcePaths)
-        ? body.sourcePaths.map(String).filter((p) => p.trim() && fsSync.existsSync(p.trim()))
-        : sourcePath && fsSync.existsSync(sourcePath)
+      const colabAccountId = typeof body.colabAccountId === 'string' ? body.colabAccountId : undefined;
+      const rawCandidates: string[] = Array.isArray(body.sourcePaths)
+        ? body.sourcePaths.map(String)
+        : sourcePath
           ? [sourcePath]
           : [];
+      const sourcePaths: string[] = [];
+      for (const cand of rawCandidates) {
+        if (!cand.trim()) continue;
+        const resolved = await this.resolveVideoSourceReference(cand.trim());
+        if (
+          resolved.startsWith('/content/') ||
+          resolved.startsWith('MyDrive/') ||
+          fsSync.existsSync(resolved)
+        ) {
+          sourcePaths.push(resolved);
+        }
+      }
 
       if (!isScene && body.encodeOnGpu === true && sourcePaths.length > 0) {
         const target = await backendRegistry.resolveTargetBackend({
@@ -1293,10 +1312,12 @@ export class StudioWorkspace {
           const firstExt = path.extname(sourcePaths[0]).toLowerCase();
           const inferredKind: 'image' | 'audio' | 'video' =
             body.kind === 'audio' ||
+            body.mediaKind === 'audio' ||
             roleStr === 'audio' ||
             ['.wav', '.mp3', '.flac', '.m4a', '.ogg'].includes(firstExt)
               ? 'audio'
               : body.kind === 'video' ||
+                  body.mediaKind === 'video' ||
                   roleStr === 'motion' ||
                   roleStr === 'video' ||
                   ['.mp4', '.mov', '.webm', '.mkv'].includes(firstExt)
@@ -1312,6 +1333,7 @@ export class StudioWorkspace {
               target,
               sourcePaths[0],
               `refpack_aud_${cleanBase}${firstExt || '.wav'}`,
+              colabAccountId,
             );
             encodeGraph['audio_vae'] = {
               class_type: 'VAELoader',
@@ -1334,6 +1356,7 @@ export class StudioWorkspace {
               target,
               sourcePaths[0],
               `refpack_vid_${cleanBase}${firstExt || '.mp4'}`,
+              colabAccountId,
             );
             encodeGraph['vae'] = {
               class_type: 'VAELoader',
@@ -1371,7 +1394,12 @@ export class StudioWorkspace {
             for (let i = 0; i < sourcePaths.length; i += 1) {
               const ext = path.extname(sourcePaths[i]) || '.png';
               uploadedImgs.push(
-                await backendRegistry.uploadInputImage(target, sourcePaths[i], `refpack_img_${cleanBase}_${i}${ext}`),
+                await backendRegistry.uploadInputImage(
+                  target,
+                  sourcePaths[i],
+                  `refpack_img_${cleanBase}_${i}${ext}`,
+                  colabAccountId,
+                ),
               );
             }
             uploadedImgs.forEach((imgName, idx) => {
@@ -1406,6 +1434,7 @@ export class StudioWorkspace {
             },
           };
           const execRes = await backendRegistry.executeComfyGraph(target, encodeGraph, {
+            colabAccountId,
             timeoutMs: 240_000,
           });
           if (execRes.status === 'failed') {
@@ -2085,16 +2114,21 @@ export class StudioWorkspace {
     projectId?: string;
     shotId?: string;
     preset?: string;
+    crf?: number;
     denoise?: number;
     steps?: number;
     rtxVsrPostprocess?: boolean;
     rtxVsrScale?: number;
     rtxVsrQuality?: string;
+    rtxVsrResizeType?: 'scale by multiplier' | 'target dimensions';
+    rtxVsrWidth?: number;
+    rtxVsrHeight?: number;
     relayVsrPostprocess?: boolean;
     true2kMode?: string;
     deliveryPreset?: string;
     policy?: string;
     backendId?: string;
+    colabAccountId?: string;
     keepWarm?: boolean;
     wait?: boolean;
   }): Promise<Record<string, unknown>> {
@@ -2120,6 +2154,7 @@ export class StudioWorkspace {
         shotId: input.shotId,
         sequence: sequenceStr,
         preset,
+        ...(typeof input.crf === 'number' ? { crf: input.crf } : {}),
         targetMp: 2.1,
         denoise: input.denoise ?? 0.2,
         ...(input.steps ? { steps: input.steps } : {}),
@@ -2129,6 +2164,7 @@ export class StudioWorkspace {
       },
       policy: input.policy || 'colab_live',
       backendId: input.backendId,
+      colabAccountId: input.colabAccountId,
       keepWarm: input.keepWarm !== false,
       wait: input.wait,
       outputPrefix: `${proj.id}/upscale_2k`,
@@ -2139,13 +2175,17 @@ export class StudioWorkspace {
       const vsrOut = await this.upscaleVideoRtxVsr({
         sourceRequestId: request.id,
         projectId: proj.id,
+        resizeType: input.rtxVsrResizeType || 'scale by multiplier',
         scale: input.rtxVsrScale ?? 2.0,
+        ...(input.rtxVsrWidth ? { width: input.rtxVsrWidth } : {}),
+        ...(input.rtxVsrHeight ? { height: input.rtxVsrHeight } : {}),
         quality: input.rtxVsrQuality || 'HIGHBITRATE_ULTRA',
         engine: 'standalone',
         codec: 'hevc_10bit',
         crf: 14,
         policy: input.policy || 'colab_live',
         backendId: input.backendId,
+        colabAccountId: input.colabAccountId,
         keepWarm: input.keepWarm !== false,
         wait: true,
       });
