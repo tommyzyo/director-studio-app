@@ -790,6 +790,7 @@ export function registerAgentStudioTools(server: McpServer): void {
         character: z.string().optional(),
         state: z.string().optional(),
         sourcePath: z.string().optional(),
+        sourcePaths: z.array(z.string()).optional(),
         encodeOnGpu: z.boolean().optional(),
         referenceMegapixels: z.number().optional(),
         backendId: z.string().optional(),
