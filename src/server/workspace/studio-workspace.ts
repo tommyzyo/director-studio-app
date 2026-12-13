@@ -1705,6 +1705,8 @@ export class StudioWorkspace {
     lastFrame?: string;
     preset?: string;
     steps?: number;
+    seed?: number;
+    pinWindow?: string;
     width?: number;
     height?: number;
     refPacks?: Array<RefPackSlotInput | string>;
@@ -1784,6 +1786,7 @@ export class StudioWorkspace {
         lastFrame: input.lastFrame,
         preset: input.preset || 'sweetsmile_v2_9step_hq',
         ...(input.steps ? { steps: input.steps } : {}),
+        ...(typeof input.seed === 'number' ? { seed: input.seed } : {}),
         ...(input.width ? { width: input.width } : {}),
         ...(input.height ? { height: input.height } : {}),
       },

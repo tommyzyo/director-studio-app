@@ -887,9 +887,9 @@ export class BackendRegistry {
             : [];
           if (clipChoices.length > 0 && !clipChoices.includes('qwen3.5_9b_w4a8_gptq.safetensors')) {
             const cloned = JSON.parse(JSON.stringify(workflowGraph)) as Record<string, Record<string, unknown>>;
-            delete cloned['pe_clip'];
-            delete cloned['pe_gen'];
-            delete cloned['pe_extract'];
+            for (const peKey of ['pe_clip', 'pe_sys', 'pe_user', 'pe_task', 'pe_prompt', 'pe_gen', 'pe_extract']) {
+              delete cloned[peKey];
+            }
             if (cloned['5']?.inputs) {
               (cloned['5'].inputs as Record<string, unknown>).prompt = rawFallback;
             }

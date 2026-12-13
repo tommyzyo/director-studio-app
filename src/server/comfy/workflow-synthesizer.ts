@@ -9,6 +9,11 @@
 
 import crypto from 'node:crypto';
 import { H3_COLD_START_CAPSULES, H3_MODELS } from '../../shared/h3-catalog.js';
+import {
+  MINIMAX_H3_PE_EDIT_TEMPLATE,
+  MINIMAX_H3_PE_SYSTEM_PROMPT,
+  MINIMAX_H3_PE_T2I_TEMPLATE,
+} from './minimax-h3-pe-prompts.js';
 
 export interface LoraMountInput {
   loraIdOrPath: string;
@@ -763,27 +768,13 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
         const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
         const g = gcd(width, height);
         const ratioStr = `${width / g}:${height / g}`;
-        const peSysPrompt =
-          'Reason in the thinking section first. The visible final content must be exactly one JSON object with exactly two keys: expanded_caption and aspect_ratio. Every ASCII double quotation mark used as caption content inside expanded_caption must be serialized as the JSON escape sequence \\". Do not output text outside that object.';
-        const peUserPrompt = isEdit && refImages.length > 0
-          ? [
-              'You are an expert visual director enhancing an image-editing / Master-Reframe instruction into a rich, reference-grounded description of the target image.',
-              'Input images are labeled sequentially starting from <Picture 1>. Assign <Subject N> naturally to each retained or transferred entity, prop, environment, or artistic medium/style from <Picture 1..N> ("The ... in <Picture 1> is <Subject 1>."), then state "The target image..." with explicit preservation/change relationships for each <Subject N>, followed by rich, concrete visual details of the reframed camera angle, lighting, brushstrokes/textures, scale, and changed actions.',
-              'Strictly preserve every explicitly requested artistic medium, brushstroke/electronic-art aesthetic, and anatomical/text exclusion rule. Write expanded_caption as one continuous English paragraph with no line breaks.',
-              `Return ONLY valid JSON: {"expanded_caption":"...","aspect_ratio":"${ratioStr}"}`,
-              `User Aspect Ratio Selection: ${ratioStr}`,
-              `User Editing Instruction: ${JSON.stringify(promptText)}`,
-              'output_text:',
-            ].join('\n')
-          : [
-              'You are an expert visual art director and cinematographer expanding a text-to-image brief into an inspectable, richly detailed English visual specification.',
-              'Preserve every hard requirement from the input—especially any hybrid fine-art / impasto / sumi-ink / electronic CRT phosphor repaint style, scale cues, camera angle, lighting direction, prop anatomy, and zero-text rules—and enrich materials, surface marks, spatial depth, and atmospheric physics without diluting the artistic medium into generic smooth CGI.',
-              'Write expanded_caption as one continuous English paragraph with no line breaks.',
-              `Return ONLY valid JSON: {"expanded_caption":"...","aspect_ratio":"${ratioStr}"}`,
-              `Requested Aspect Ratio: ${ratioStr}`,
-              `input_text: ${promptText}`,
-              'output_text:',
-            ].join('\n');
+        const peTaskTemplate =
+          isEdit && refImages.length > 0
+            ? MINIMAX_H3_PE_EDIT_TEMPLATE.replace(
+                'User input: {input text}',
+                `User Aspect Ratio Selection: ${ratioStr}\nUser input: {input text}`,
+              )
+            : MINIMAX_H3_PE_T2I_TEMPLATE;
 
         graph['pe_clip'] = {
           class_type: 'CLIPLoader',
@@ -794,14 +785,38 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
           },
           _meta: { title: 'Load PE CLIP (Qwen3.5-9B)' },
         };
+        graph['pe_sys'] = {
+          class_type: 'PrimitiveStringMultiline',
+          inputs: { value: MINIMAX_H3_PE_SYSTEM_PROMPT },
+          _meta: { title: 'Text (system_prompt)' },
+        };
+        graph['pe_user'] = {
+          class_type: 'PrimitiveStringMultiline',
+          inputs: { value: promptText },
+          _meta: { title: 'Text (user_prompt)' },
+        };
+        graph['pe_task'] = {
+          class_type: 'PrimitiveStringMultiline',
+          inputs: { value: peTaskTemplate },
+          _meta: { title: 'Text (task_prompt)' },
+        };
+        graph['pe_prompt'] = {
+          class_type: 'StringReplace',
+          inputs: {
+            string: ['pe_task', 0],
+            find: '{input text}',
+            replace: ['pe_user', 0],
+          },
+          _meta: { title: 'Inject Prompt into PE Template' },
+        };
         graph['pe_gen'] = {
           class_type: 'TextGenerateV2',
           inputs: {
             clip: ['pe_clip', 0],
             ...peTextGenImages,
-            system_prompt: peSysPrompt,
-            prompt: peUserPrompt,
-            max_length: 8192,
+            system_prompt: ['pe_sys', 0],
+            prompt: ['pe_prompt', 0],
+            max_length: isEdit ? 8196 : 8192,
             sampling_mode: 'on',
             'sampling_mode.temperature': 1.0,
             'sampling_mode.top_k': 20,
