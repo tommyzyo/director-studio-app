@@ -922,7 +922,7 @@ export class BackendRegistry {
             ? 'h3_image'
             : unetName || 'generic';
     const prevFamily = colabLastFamilyByEndpoint.get(runtime.endpoint);
-    if (prevFamily && prevFamily !== currentFamily && prevFamily !== 'refpack_encode') {
+    if ((!prevFamily || prevFamily !== currentFamily) && prevFamily !== 'refpack_encode') {
       await colabEngine
         .callComfyHttpOnRuntime(runtime.endpoint, 'POST', '/free', { unload_models: true, free_memory: true }, 20_000)
         .catch(() => {});
@@ -967,17 +967,29 @@ export class BackendRegistry {
       }
       if (!histRes || histRes.status === 502 || histRes.status === 503) {
         consecutiveUnreachable += 1;
-        if (consecutiveUnreachable >= 4) {
-          colabLastFamilyByEndpoint.delete(runtime.endpoint);
-          await colabEngine.bootComfyUiOnRuntime(runtime.endpoint).catch(() => {});
-          return {
-            promptId,
-            backendId: 'colab-cloud',
-            backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
-            status: 'failed',
-            artifacts: [],
-            error: `Colab ComfyUI (:8188) 进程异常中断并已自动重启恢复 (promptId=${promptId})，请重试该任务`,
-          };
+        if (consecutiveUnreachable >= 5) {
+          // Verify whether main.py PID actually died or is just busy streaming multi-GB safetensors from DriveFS
+          const pidCheck = await colabEngine
+            .executePythonOnColab(
+              runtime.endpoint,
+              'import subprocess\nr = subprocess.run(["pgrep", "-f", "main.py.*--listen"], capture_output=True, text=True)\nprint("COMFY_ALIVE=" + ("1" if r.stdout.strip() else "0"))',
+              25,
+            )
+            .catch(() => ({ stdout: 'COMFY_ALIVE=1', stderr: '', status: 'ok' as const }));
+          if (pidCheck.stdout.includes('COMFY_ALIVE=0')) {
+            colabLastFamilyByEndpoint.delete(runtime.endpoint);
+            await colabEngine.mountDriveOnRuntime(runtime.endpoint).catch(() => {});
+            await colabEngine.bootComfyUiOnRuntime(runtime.endpoint).catch(() => {});
+            return {
+              promptId,
+              backendId: 'colab-cloud',
+              backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+              status: 'failed',
+              artifacts: [],
+              error: `Colab ComfyUI (:8188) 进程异常退出并已自动重挂云盘与重启恢复 (promptId=${promptId})，请重试该任务`,
+            };
+          }
+          consecutiveUnreachable = 0;
         }
       } else {
         consecutiveUnreachable = 0;

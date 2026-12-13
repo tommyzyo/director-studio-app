@@ -2527,7 +2527,7 @@ export class ColabEngine {
       '    try:',
       '        import torch',
       '        if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)) >= 60.0:',
-      '            launch_args.extend(["--highvram", "--cache-none", "--fast"])',
+      '            launch_args.extend(["--cache-none", "--fast"])',
       '        from sageattention import sageattn',
       '        _q = torch.zeros((1, 2, 64, 128), device="cuda", dtype=torch.bfloat16)',
       '        _ = sageattn(_q, _q, _q, tensor_layout="HND", is_causal=False)',
