@@ -2453,9 +2453,11 @@ export class ColabEngine {
       '    uv_bin = shutil.which("uv")',
       '    has_wh = wheelhouse_dir.is_dir() and any(wheelhouse_dir.glob("*.whl"))',
       '    if has_wh:',
-      '        for pkg_spec in ("sageattention==1.0.6", "nvidia-vfx==0.2.0.0", "voxcpm", "soundfile"):',
+      '        for pkg_spec in ("sageattention==1.0.6", "nvidia-vfx==0.2.0.0"):',
       '            cmd_pkg = [uv_bin, "pip", "install", "--system", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", pkg_spec] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", pkg_spec]',
       '            subprocess.run(cmd_pkg, check=False, timeout=60)',
+      '    cmd_vox = [uv_bin, "pip", "install", "--system", "-q", "--find-links", str(wheelhouse_dir), "voxcpm", "soundfile"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--find-links", str(wheelhouse_dir), "voxcpm", "soundfile"]',
+      '    subprocess.run(cmd_vox, check=False, timeout=120)',
       '    req_files = [comfy_dir / "requirements.txt"] + sorted((comfy_dir / "custom_nodes").glob("*/requirements.txt"))',
       '    skip_p = ("torch", "torchvision", "torchaudio", "triton")',
       '    filtered = []',
@@ -2518,7 +2520,7 @@ export class ColabEngine {
       '    (compat_dir / "__init__.py").write_text("import threading\\n_L = threading.local()\\ntry:\\n import comfy.sd as _cs, comfy.ldm.minimax.vae as _mv\\n if not getattr(_cs.VAE.__init__, \\"_dx2\\", False):\\n  _o1 = _cs.VAE.__init__\\n  def _p1(s, *a, **k):\\n   _L.sd = a[0] if a else k.get(\\"sd\\")\\n   try: return _o1(s, *a, **k)\\n   finally: _L.sd = None\\n  _p1._dx2 = True; _cs.VAE.__init__ = _p1\\n if not getattr(_mv.MiniMaxH3VideoVAE.__init__, \\"_dx2\\", False):\\n  _o2 = _mv.MiniMaxH3VideoVAE.__init__\\n  def _p2(s, *a, **k):\\n   sd = getattr(_L, \\"sd\\", None)\\n   if isinstance(sd, dict) and len(a) < 2 and k.get(\\"out_ch\\", 3) == 3:\\n    w = sd.get(\\"decoder.proj_out.weight\\")\\n    if w is not None and hasattr(w, \\"shape\\") and len(w.shape) == 2 and int(w.shape[0]) > 3072 and int(w.shape[0]) % 1024 == 0: k[\\"out_ch\\"] = int(w.shape[0]) // 1024\\n   return _o2(s, *a, **k)\\n  _p2._dx2 = True; _mv.MiniMaxH3VideoVAE.__init__ = _p2\\nexcept Exception: pass\\nNODE_CLASS_MAPPINGS = {}\\nNODE_DISPLAY_NAME_MAPPINGS = {}\\n", "utf-8")',
       '    vox_dir = comfy_dir / "custom_nodes" / "DirectorVoxCPM2"',
       '    vox_dir.mkdir(parents=True, exist_ok=True)',
-      '    (vox_dir / "__init__.py").write_text("import inspect, os, random, re, subprocess, uuid\\nfrom pathlib import Path\\nimport folder_paths\\nclass VoxCPM2UltimateClone:\\n OUTPUT_NODE = True\\n CATEGORY = \\"audio/voxcpm2\\"\\n RETURN_TYPES = ()\\n FUNCTION = \\"run\\"\\n @classmethod\\n def INPUT_TYPES(cls):\\n  return {\\"required\\": {\\"text\\": (\\"STRING\\", {\\"multiline\\": True})}, \\"optional\\": {\\"clone_mode\\": (\\"STRING\\", {\\"default\\": \\"voice_design\\"}), \\"control_instruction\\": (\\"STRING\\", {\\"default\\": \\"\\"}), \\"ref_audio\\": (\\"STRING\\", {\\"default\\": \\"\\"}), \\"prompt_text\\": (\\"STRING\\", {\\"default\\": \\"\\"}), \\"cfg_value\\": (\\"FLOAT\\", {\\"default\\": 2.2}), \\"inference_timesteps\\": (\\"INT\\", {\\"default\\": 20}), \\"denoise\\": (\\"BOOLEAN\\", {\\"default\\": False}), \\"normalize\\": (\\"BOOLEAN\\", {\\"default\\": True}), \\"output_format\\": (\\"STRING\\", {\\"default\\": \\"wav\\"}), \\"filename_prefix\\": (\\"STRING\\", {\\"default\\": \\"voxcpm2\\"}), \\"seed\\": (\\"INT\\", {\\"default\\": 0})}}\\n def run(self, text, clone_mode=\\"voice_design\\", control_instruction=\\"\\", ref_audio=\\"\\", prompt_text=\\"\\", cfg_value=2.2, inference_timesteps=20, denoise=False, normalize=True, output_format=\\"wav\\", filename_prefix=\\"voxcpm2\\", seed=0):\\n  import comfy.model_management as mm, numpy as np, soundfile as sf, torch\\n  from voxcpm import VoxCPM\\n  mm.unload_all_models(); mm.soft_empty_cache()\\n  m_dir = next((str(p) for p in (Path(folder_paths.models_dir)/\\"voxcpm2\\", Path(\\"/content/drive/MyDrive/AI_Workstation/Director_Colab_CUDA/models/voxcpm2\\")) if (p/\\"model.safetensors\\").is_file()), \\"openbmb/VoxCPM2\\")\\n  m = VoxCPM.from_pretrained(m_dir, load_denoiser=False, optimize=False, device=\\"cuda\\" if torch.cuda.is_available() else \\"cpu\\")\\n  txt = str(text).strip()\\n  if clone_mode in (\\"voice_design\\", \\"controllable\\"):\\n   c = re.sub(r\\"[()（）]\\", \\"\\", str(control_instruction or \\"\\")).strip()\\n   if c: txt = f\\"({c}){txt}\\"\\n  sd = int(seed or random.randint(1, 2147483647)); random.seed(sd); torch.manual_seed(sd)\\n  kw = {\\"text\\": txt, \\"cfg_value\\": float(cfg_value), \\"inference_timesteps\\": int(inference_timesteps), \\"normalize\\": bool(normalize), \\"denoise\\": False}\\n  ra = str(ref_audio or \\"\\").strip()\\n  if ra and not os.path.isabs(ra):\\n   cand = Path(folder_paths.get_input_directory()) / ra\\n   if cand.is_file(): ra = str(cand)\\n  if clone_mode == \\"ultimate\\" and ra: kw[\\"prompt_wav_path\\"] = ra; kw[\\"reference_wav_path\\"] = ra; kw[\\"prompt_text\\"] = str(prompt_text or \\"\\")\\n  elif clone_mode == \\"controllable\\" and ra: kw[\\"reference_wav_path\\"] = ra\\n  if \\"seed\\" in inspect.signature(m._generate).parameters: kw[\\"seed\\"] = sd\\n  wav = m.generate(**kw); sr = int(getattr(m.tts_model, \\"sample_rate\\", 48000))\\n  arr = np.squeeze(wav.detach().cpu().float().numpy() if isinstance(wav, torch.Tensor) else np.asarray(wav, dtype=np.float32))\\n  ext = \\".mp3\\" if str(output_format).lower() == \\"mp3\\" else \\".wav\\"\\n  fn = f\\"{re.sub(r\'[^A-Za-z0-9._-]+\', \'_\', str(filename_prefix))}_{uuid.uuid4().hex[:8]}{ext}\\"\\n  op = Path(folder_paths.get_output_directory()) / fn\\n  if ext == \\".mp3\\":\\n   tw = Path(\\"/tmp/vox_tmp.wav\\"); sf.write(str(tw), arr, sr, subtype=\\"PCM_16\\"); subprocess.run([\\"ffmpeg\\", \\"-y\\", \\"-i\\", str(tw), \\"-q:a\\", \\"0\\", str(op)], check=True)\\n  else: sf.write(str(op), arr, sr, subtype=\\"PCM_16\\")\\n  del m; torch.cuda.empty_cache()\\n  return {\\"ui\\": {\\"audio\\": [{\\"filename\\": fn, \\"subfolder\\": \\"\\", \\"type\\": \\"output\\"}]}}\\nNODE_CLASS_MAPPINGS = {\\"VoxCPM2UltimateClone\\": VoxCPM2UltimateClone}\\nNODE_DISPLAY_NAME_MAPPINGS = {\\"VoxCPM2UltimateClone\\": \\"VoxCPM2 Ultimate Clone & Voice Design\\"}\\n", "utf-8")',
+      '    (vox_dir / "__init__.py").write_text("import inspect, os, random, re, subprocess, sys, uuid\\nfrom pathlib import Path\\nimport folder_paths\\nclass VoxCPM2UltimateClone:\\n OUTPUT_NODE = True\\n CATEGORY = \\"audio/voxcpm2\\"\\n RETURN_TYPES = ()\\n FUNCTION = \\"run\\"\\n @classmethod\\n def INPUT_TYPES(cls):\\n  return {\\"required\\": {\\"text\\": (\\"STRING\\", {\\"multiline\\": True})}, \\"optional\\": {\\"clone_mode\\": (\\"STRING\\", {\\"default\\": \\"voice_design\\"}), \\"control_instruction\\": (\\"STRING\\", {\\"default\\": \\"\\"}), \\"ref_audio\\": (\\"STRING\\", {\\"default\\": \\"\\"}), \\"prompt_text\\": (\\"STRING\\", {\\"default\\": \\"\\"}), \\"cfg_value\\": (\\"FLOAT\\", {\\"default\\": 2.2}), \\"inference_timesteps\\": (\\"INT\\", {\\"default\\": 20}), \\"denoise\\": (\\"BOOLEAN\\", {\\"default\\": False}), \\"normalize\\": (\\"BOOLEAN\\", {\\"default\\": True}), \\"output_format\\": (\\"STRING\\", {\\"default\\": \\"wav\\"}), \\"filename_prefix\\": (\\"STRING\\", {\\"default\\": \\"voxcpm2\\"}), \\"seed\\": (\\"INT\\", {\\"default\\": 0})}}\\n def run(self, text, clone_mode=\\"voice_design\\", control_instruction=\\"\\", ref_audio=\\"\\", prompt_text=\\"\\", cfg_value=2.2, inference_timesteps=20, denoise=False, normalize=True, output_format=\\"wav\\", filename_prefix=\\"voxcpm2\\", seed=0):\\n  try:\\n   import voxcpm, wetext, soundfile\\n  except Exception:\\n   subprocess.run([sys.executable, \\"-m\\", \\"pip\\", \\"install\\", \\"-q\\", \\"voxcpm\\", \\"wetext\\", \\"soundfile\\"], check=True)\\n  import comfy.model_management as mm, numpy as np, soundfile as sf, torch\\n  from voxcpm import VoxCPM\\n  mm.unload_all_models(); mm.soft_empty_cache()\\n  m_dir = next((str(p) for p in (Path(folder_paths.models_dir)/\\"voxcpm2\\", Path(\\"/content/drive/MyDrive/AI_Workstation/Director_Colab_CUDA/models/voxcpm2\\")) if (p/\\"model.safetensors\\").is_file()), \\"openbmb/VoxCPM2\\")\\n  m = VoxCPM.from_pretrained(m_dir, load_denoiser=False, optimize=False, device=\\"cuda\\" if torch.cuda.is_available() else \\"cpu\\")\\n  txt = str(text).strip()\\n  if clone_mode in (\\"voice_design\\", \\"controllable\\"):\\n   c = re.sub(r\\"[()（）]\\", \\"\\", str(control_instruction or \\"\\")).strip()\\n   if c: txt = f\\"({c}){txt}\\"\\n  sd = int(seed or random.randint(1, 2147483647)); random.seed(sd); torch.manual_seed(sd)\\n  kw = {\\"text\\": txt, \\"cfg_value\\": float(cfg_value), \\"inference_timesteps\\": int(inference_timesteps), \\"normalize\\": bool(normalize), \\"denoise\\": False}\\n  ra = str(ref_audio or \\"\\").strip()\\n  if ra and not os.path.isabs(ra):\\n   cand = Path(folder_paths.get_input_directory()) / ra\\n   if cand.is_file(): ra = str(cand)\\n  if clone_mode == \\"ultimate\\" and ra: kw[\\"prompt_wav_path\\"] = ra; kw[\\"reference_wav_path\\"] = ra; kw[\\"prompt_text\\"] = str(prompt_text or \\"\\")\\n  elif clone_mode == \\"controllable\\" and ra: kw[\\"reference_wav_path\\"] = ra\\n  if \\"seed\\" in inspect.signature(m._generate).parameters: kw[\\"seed\\"] = sd\\n  wav = m.generate(**kw); sr = int(getattr(m.tts_model, \\"sample_rate\\", 48000))\\n  arr = np.squeeze(wav.detach().cpu().float().numpy() if isinstance(wav, torch.Tensor) else np.asarray(wav, dtype=np.float32))\\n  ext = \\".mp3\\" if str(output_format).lower() == \\"mp3\\" else \\".wav\\"\\n  fn = f\\"{re.sub(r\'[^A-Za-z0-9._-]+\', \'_\', str(filename_prefix))}_{uuid.uuid4().hex[:8]}{ext}\\"\\n  op = Path(folder_paths.get_output_directory()) / fn\\n  if ext == \\".mp3\\":\\n   tw = Path(\\"/tmp/vox_tmp.wav\\"); sf.write(str(tw), arr, sr, subtype=\\"PCM_16\\"); subprocess.run([\\"ffmpeg\\", \\"-y\\", \\"-i\\", str(tw), \\"-q:a\\", \\"0\\", str(op)], check=True)\\n  else: sf.write(str(op), arr, sr, subtype=\\"PCM_16\\")\\n  del m; torch.cuda.empty_cache()\\n  return {\\"ui\\": {\\"audio\\": [{\\"filename\\": fn, \\"subfolder\\": \\"\\", \\"type\\": \\"output\\"}]}}\\nNODE_CLASS_MAPPINGS = {\\"VoxCPM2UltimateClone\\": VoxCPM2UltimateClone}\\nNODE_DISPLAY_NAME_MAPPINGS = {\\"VoxCPM2UltimateClone\\": \\"VoxCPM2 Ultimate Clone & Voice Design\\"}\\n", "utf-8")',
       `    launch_args = [sys.executable, "main.py", "--listen", "127.0.0.1", "--port", "${port}", "--disable-auto-launch", "--disable-mmap"]`,
       '    if drive_out_dir is not None:',
       '        launch_args.extend(["--output-directory", str(drive_out_dir)])',
@@ -3078,11 +3080,11 @@ export class ColabEngine {
       '        except Exception: pass',
       '        os.close(fd)',
       '    except Exception: pass',
-      '    for _ in range(18):',
+      '    for _ in range(28):',
       '        try:',
       '            raw_id = os.getxattr(str(target), "user.drive.id")',
-      '            fid = raw_id.decode("utf-8", errors="ignore").strip()',
-      '            if fid: break',
+      '            cand_id = raw_id.decode("utf-8", errors="ignore").strip()',
+      '            if cand_id and not cand_id.startswith("local-"): fid = cand_id; break',
       '        except Exception:',
       '            pass',
       '        if not str(target).startswith("/content/drive/"): break',
@@ -3118,7 +3120,9 @@ export class ColabEngine {
           sizeBytes?: number;
           thumbB64?: string;
         };
-        if (parsed.driveFileId) driveFileId = parsed.driveFileId;
+        if (parsed.driveFileId && !parsed.driveFileId.startsWith('local-')) {
+          driveFileId = parsed.driveFileId;
+        }
         if (parsed.drivePath) drivePath = parsed.drivePath.replace(/^\/content\/drive\//, '');
         if (typeof parsed.sizeBytes === 'number' && parsed.sizeBytes > 0) sizeBytes = parsed.sizeBytes;
         if (parsed.thumbB64) thumbBytes = Buffer.from(parsed.thumbB64, 'base64');
@@ -3135,11 +3139,14 @@ export class ColabEngine {
       }
     }
 
-    // 2. Fallback Drive v3 REST API lookup if xattr was not yet populated
+    // 2. Fallback Drive v3 REST API lookup (with brief sync retry) if xattr was still local-* during upload
     if (!driveFileId) {
-      const lookedUp = await this.lookupDriveFileByName(session.accountId, filename);
-      if (lookedUp.id) driveFileId = lookedUp.id;
-      if (!sizeBytes && lookedUp.sizeBytes) sizeBytes = lookedUp.sizeBytes;
+      for (let attempt = 0; attempt < 3 && !driveFileId; attempt += 1) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 2000));
+        const lookedUp = await this.lookupDriveFileByName(session.accountId, filename);
+        if (lookedUp.id) driveFileId = lookedUp.id;
+        if (!sizeBytes && lookedUp.sizeBytes) sizeBytes = lookedUp.sizeBytes;
+      }
     }
 
     const email = session.accountEmail || undefined;
