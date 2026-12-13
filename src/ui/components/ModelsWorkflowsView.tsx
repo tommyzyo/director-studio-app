@@ -117,7 +117,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
           {t('制片核心模型', 'Core Models')} ({models.length})
         </button>
         <button type="button" role="tab" aria-selected={subTab === 'templates'} className="ds-subtab" onClick={() => setSubTab('templates')}>
-          {t('四大工作流模板', 'Workflow Templates')} ({templates.length})
+          {t('五大工作流模板', 'Workflow Templates')} ({templates.length})
         </button>
         <button type="button" role="tab" aria-selected={subTab === 'deployments'} className="ds-subtab" onClick={() => setSubTab('deployments')}>
           {t('无服务器端点', 'Deployments')} ({deployments.length})
@@ -131,7 +131,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
         <div className="ds-grid-2">
           <section className="ds-card ds-stack">
             <div className="ds-card-header">
-              <h2 className="ds-card-title">{t('全栈制片四大核心模型目录 (视频 · 生图 · 配音 · 配乐)', 'Unified 4-Pillar Production Model Catalog')}</h2>
+              <h2 className="ds-card-title">{t('全栈制片五大核心模型目录 (视频 · 超分 · 生图 · 配音 · 配乐)', 'Unified 5-Pillar Production Model Catalog')}</h2>
               <span className="ds-badge">{filteredModels.length} / {models.length}</span>
             </div>
 

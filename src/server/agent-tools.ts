@@ -1072,9 +1072,9 @@ export function registerAgentStudioTools(server: McpServer): void {
   server.registerTool(
     'studio_film_upscale',
     {
-      title: '3D Joint Latent 2K Upscale',
+      title: '3D Joint Latent 2K Upscale (+ Optional Stage 3 RTX VSR)',
       description:
-        'Run Stage 2 2K joint latent upscale (default: upscale_detail_vae_2x_clean, 10-bit BT.709) with optional Stage 3 RelayVSR.',
+        'Run Stage 2 2K joint latent upscale (default: upscale_detail_vae_2x_clean, 10-bit BT.709) with optional Stage 3 standalone NVIDIA RTX VSR 2x ULTRA / HIGHBITRATE_ULTRA.',
       inputSchema: {
         project: z.string().optional(),
         shotId: z.string().optional(),
@@ -1088,6 +1088,11 @@ export function registerAgentStudioTools(server: McpServer): void {
           .default('upscale_detail_vae_2x_clean'),
         denoise: z.number().min(0).max(1).default(0.2),
         steps: z.number().int().min(1).max(30).optional(),
+        rtxVsrPostprocess: z.boolean().default(false),
+        rtxVsrScale: z.number().min(1).max(4).default(2.0),
+        rtxVsrQuality: z
+          .enum(['ULTRA', 'HIGHBITRATE_ULTRA', 'HIGH', 'MEDIUM', 'DENOISE_ULTRA', 'DEBLUR_ULTRA'])
+          .default('HIGHBITRATE_ULTRA'),
         relayVsrPostprocess: z.boolean().default(false),
         true2kMode: z.enum(['true2k_direct', 'true2k_tiled_vsr']).default('true2k_direct'),
         deliveryPreset: z
@@ -1114,6 +1119,9 @@ export function registerAgentStudioTools(server: McpServer): void {
         preset: args.preset,
         denoise: args.denoise,
         steps: args.steps,
+        rtxVsrPostprocess: args.rtxVsrPostprocess,
+        rtxVsrScale: args.rtxVsrScale,
+        rtxVsrQuality: args.rtxVsrQuality,
         relayVsrPostprocess: args.relayVsrPostprocess,
         true2kMode: args.true2kMode,
         deliveryPreset: args.deliveryPreset,
@@ -1123,6 +1131,69 @@ export function registerAgentStudioTools(server: McpServer): void {
         wait: args.wait,
       });
       return jsonResult(`Submitted 2K upscale (${args.preset}).`, res);
+    },
+  );
+
+  server.registerTool(
+    'studio_rtx_vsr_upscale',
+    {
+      title: 'NVIDIA RTX VSR Terminal Atomic Video Upscale (2x ULTRA / 4K)',
+      description:
+        'Terminal Stage 3 atomic video super-resolution via NVIDIA RTX Video Super Resolution (nvidia-vfx 0.2.0.0). Runs standalone streaming nvvfx.VideoSuperRes + hardware NVENC + lossless audio passthrough by default (no ComfyUI RAM bottleneck), or via ComfyUI 5-node RTXVideoSuperResolution graph.',
+      inputSchema: {
+        sourceVideo: z.string().optional(),
+        sourceRequestId: z.string().optional(),
+        assetId: z.string().optional(),
+        project: z.string().optional(),
+        resizeType: z.enum(['scale by multiplier', 'target dimensions']).default('scale by multiplier'),
+        scale: z.number().min(1).max(4).default(2.0),
+        width: z.number().int().min(64).max(8192).optional(),
+        height: z.number().int().min(64).max(8192).optional(),
+        quality: z
+          .enum(['ULTRA', 'HIGHBITRATE_ULTRA', 'HIGH', 'MEDIUM', 'LOW', 'DENOISE_ULTRA', 'DEBLUR_ULTRA'])
+          .default('ULTRA'),
+        strength: z.number().min(0).max(1).default(1.0),
+        imageEncoding: z.enum(['8-bit RGB', '10-bit RGB (RGB10A2)']).default('8-bit RGB'),
+        engine: z.enum(['standalone', 'comfyui']).default('standalone'),
+        codec: z.enum(['hevc_10bit', 'h264']).default('hevc_10bit'),
+        crf: z.number().int().min(0).max(40).default(14),
+        compute: z.enum(['colab_tier', 'local_only', 'dry_run']).default('colab_tier'),
+        backendId: z.string().optional(),
+        colabAccountId: z.string().optional(),
+        keepWarm: z.boolean().default(true),
+        wait: z.boolean().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await studioWorkspace.upscaleVideoRtxVsr({
+          sourceVideo: args.sourceVideo,
+          sourceRequestId: args.sourceRequestId,
+          assetId: args.assetId,
+          projectId: args.project,
+          resizeType: args.resizeType,
+          scale: args.scale,
+          width: args.width,
+          height: args.height,
+          quality: args.quality,
+          strength: args.strength,
+          imageEncoding: args.imageEncoding,
+          engine: args.engine,
+          codec: args.codec,
+          crf: args.crf,
+          policy: args.compute,
+          backendId: args.backendId,
+          colabAccountId: args.colabAccountId,
+          keepWarm: args.keepWarm,
+          wait: args.wait ?? true,
+        });
+        return jsonResult(
+          `RTX VSR (${args.quality} · ${args.resizeType === 'scale by multiplier' ? `${args.scale}x` : `${args.width}x${args.height}`}) submitted.`,
+          res,
+        );
+      } catch (err) {
+        return errorResult((err as Error).message);
+      }
     },
   );
 

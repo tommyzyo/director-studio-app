@@ -1,16 +1,16 @@
 /**
- * Streamlined Unified Director Studio Catalog.
+ * Streamlined Unified Director Studio Catalog (Pure Colab Cloud All-in-One Ready).
  *
  * Consolidates the entire plugin around ONE single unified Cold-Start Capsule and
- * the 4 active production workflow pillars:
- *  1. Video (OBVPM v5): Hybrid B25-49 + SweetsmileV2 9-Step ManualSigmas + Sol-Attn + RefPacks (image/audio/motion) + 2X Detail-v1 True 2K
+ * the 5 complete production pillars:
+ *  1. Video (OBVPM v5): Hybrid B25-49 + SweetsmileV2 9-Step ManualSigmas + Sol-Attn + RefPacks + 2× Detail-v1 True 2K
  *  2. Image (MiniMax-H3-Image): 4MP T2I + Multi-Image Master Reframe Edit (with Qwen3.5-9B PE)
  *  3. Voice / TTS (VoxCPM2): 48kHz Voice Design, Controllable & Zero-Shot Ultimate Voice Cloning
  *  4. Music / Score (ACE-Step 1.5): Original Film Underscore & Vocal Song Synthesis
+ *  5. Terminal Upscale (NVIDIA RTX VSR): Standalone Streaming Tensor-Core 2× ULTRA / 4K Super-Resolution (No ComfyUI Bottleneck)
  *
  * Zero private hosts, usernames, credentials, or internal paths belong here.
  */
-
 export type H3ExecutionPolicy = 'local_gpu' | 'colab_live' | 'dry_run';
 
 export interface H3ModelParamField {
@@ -38,7 +38,7 @@ export interface H3ModelSpec {
 
 export interface H3ColdStartModelDep {
   role: string;
-  pillar?: 'video' | 'image' | 'tts' | 'music' | 'shared';
+  pillar?: 'video' | 'image' | 'tts' | 'music' | 'upscale' | 'shared';
   filename: string;
   classType: string;
   inManifest: boolean;
@@ -118,30 +118,33 @@ export const H3_COLAB_PRESETS: H3ColabPresetSpec[] = [
     id: 'director_unified_g4',
     name: '全栈制片统一主力池 (G4 96G / H100 / A100 80G)',
     gpus: ['G4 96G', 'H100 80G', 'A100 80G'],
-    description: '唯一全能冷启动胶囊热机池：单实例通跑 OBVPM v5 视频与 2× 真 2K 直解、H3 4MP 生图重取景、VoxCPM2 角色配音与 ACE-Step 1.5 配乐。',
+    description:
+      '唯一全能冷启动胶囊热机池：纯云端无本地机器即可原生通跑 OBVPM v5 视频与 2× 真 2K 直解、H3 4MP 生图重取景、VoxCPM2 配音、ACE 1.5 配乐与 RTX VSR 末端 4K/5K 超分。',
   },
   {
-    id: 'audio_image_light',
-    name: '生图 / 配音 / 配乐轻量池 (A100 40G / L4 24G)',
-    gpus: ['A100 40G', 'L4 24G'],
-    description: '低 CCU 消耗，适合单独批量跑 4MP 分镜首帧定稿、VoxCPM2 角色干声设计与 ACE-Step 1.5 原创配乐。',
+    id: 'rtx_vsr_audio_image_light',
+    name: '生图 / 配音 / 配乐 / RTX VSR 极速轻量池 (L4 24G / A100 40G)',
+    gpus: ['L4 24G', 'A100 40G'],
+    description:
+      '低 CCU 消耗（L4 仅 ~1.6 CCU/h）：原生支持 165 FPS RTX VSR ULTRA 视频超分、4MP 分镜首帧定稿、VoxCPM2 48kHz 角色干声与 ACE-Step 1.5 配乐。',
   },
 ];
 
 /**
  * Single Unified Cold-Start Capsule for the entire Director Studio plugin.
- * Eliminates multi-capsule switching confusion while covering all 4 production pillars.
+ * Sealed in Google Drive (`MyDrive/AI_Workstation/Director_Colab_CUDA`) so pure Colab Cloud
+ * runs all 5 pillars natively with zero local workstation dependency.
  */
 export const H3_COLD_START_CAPSULES: H3ColdStartCapsule[] = [
   {
     capsuleId: UNIFIED_CAPSULE_ID,
     templateId: UNIFIED_CAPSULE_TEMPLATE_ID,
-    templateName: '全栈制片统一冷启动胶囊（OBVPM v5 视频 + H3 生图 + VoxCPM2 配音 + ACE 1.5 配乐）',
+    templateName: '全栈制片统一冷启动胶囊（OBVPM 视频 + H3 生图 + VoxCPM2 配音 + ACE 1.5 配乐 + RTX VSR 超分）',
     family: 'director_unified_v5',
     targetRuntime: 'colab_cuda_g4',
     baseArchiveName: 'comfyui_cuda_capsule_v1.tar.gz',
     bootSec: 85,
-    weightGb: 76.4,
+    weightGb: 91.2,
     preloadProfile: 'director_all_in_one',
     customNodeClasses: [
       'H3Timeline',
@@ -163,6 +166,7 @@ export const H3_COLD_START_CAPSULES: H3ColdStartCapsule[] = [
       'TextEncodeAceStepAudio1.5',
       'EmptyAceStep1.5LatentAudio',
       'SaveAudioMP3',
+      'RTXVideoSuperResolution',
     ],
     models: [
       {
@@ -242,6 +246,13 @@ export const H3_COLD_START_CAPSULES: H3ColdStartCapsule[] = [
         classType: 'CheckpointLoaderSimple (ACE-Step 1.5 原创配乐与歌曲)',
         inManifest: true,
       },
+      {
+        role: 'vsr',
+        pillar: 'upscale',
+        filename: 'nvidia_vfx-0.2.0.0 (libnvidia-ngx-vsr.so.1.8.3)',
+        classType: 'nvvfx.VideoSuperRes 独立流式引擎 / RTXVideoSuperResolution (2× ULTRA)',
+        inManifest: true,
+      },
     ],
   },
 ];
@@ -293,11 +304,11 @@ export const H3_MODELS: H3ModelSpec[] = [
     technicalEngine: 'H3JointLatent + MiniMax-H3-X2-Detail-v1 PixelShuffle 2× Direct 2K (2560×1408 10-bit BT.709)',
     defaultBackend: 'colab_live',
     vramRequiredGb: 48,
-    tags: ['Stage 2 2K 母带', 'Detail-v1 2× 直解', '零色斑零幻觉', 'G4 ~3.7分钟', '10-bit BT.709'],
+    tags: ['Stage 2 2K 母带', 'Detail-v1 2× 直解', '零色斑零幻觉', '可串联 Stage 3 RTX VSR'],
     backingTemplateId: 'tpl_minimax_h3_obvpm_upscale',
     supportsLoras: false,
     description:
-      '当前制片任务 Stage 2 默认成片超分：通过 H3JointLatent 无缝合并整条 .mctx 时间轴并跳过二次 UNet 扩散幻觉，直接由 MiniMax-H3-X2-Detail-v1 2× 解出 2560×1408 真 2K 音画同步母带。',
+      'Stage 2 潜空间成片超分：通过 H3JointLatent 无缝合并整条 .mctx 时间轴并跳过二次 UNet 扩散幻觉，直解 2560×1408 真 2K 母带；可按需一键衔接末端 RTX VSR 2× ULTRA 升格 4K/5K。',
     paramsSchema: [
       {
         key: 'preset',
@@ -310,18 +321,69 @@ export const H3_MODELS: H3ModelSpec[] = [
     ],
   },
   {
+    id: 'nvidia-rtx/vsr-upscale',
+    name: 'NVIDIA RTX VSR 末端张量极速视频超分 (2× ULTRA / 4K)',
+    family: 'NVIDIA RTX Video SDK',
+    category: 'upscale',
+    technicalEngine: 'Standalone Streaming nvvfx.VideoSuperRes (scale 2× · ULTRA / HIGHBITRATE_ULTRA) + Hardware NVENC',
+    defaultBackend: 'colab_live',
+    vramRequiredGb: 4,
+    tags: ['Stage 3 末端原子放大', '免 ComfyUI 独立流式', '2× ULTRA 零幻觉', '30~165+ FPS 极速', '原声无损直通'],
+    backingTemplateId: 'tpl_nvidia_rtx_vsr_upscale',
+    supportsLoras: false,
+    description:
+      '最末端独立放大原子服务：默认绕过 ComfyUI 全视频帧张量内存瓶颈，直接以 nvvfx.VideoSuperRes 流式逐帧驱动 RTX Tensor Core (scale=2, quality=ULTRA / HIGHBITRATE_ULTRA) + 硬件 NVENC 编码并无损保留原片 48kHz 音轨；亦兼容 ComfyUI 5 节点图模式。',
+    paramsSchema: [
+      {
+        key: 'source_video',
+        label: '源视频路径 / 云盘路径 / Request ID',
+        type: 'text',
+        defaultValue: '',
+      },
+      {
+        key: 'resize_type',
+        label: '放大尺寸策略',
+        type: 'select',
+        defaultValue: 'scale by multiplier',
+        options: ['scale by multiplier', 'target dimensions'],
+      },
+      { key: 'scale', label: '放大倍率 (Multiplier · 默认 2.0)', type: 'number', defaultValue: 2 },
+      {
+        key: 'quality',
+        label: 'RTX VSR 质量档位 (洁净 2K 母带推荐 HIGHBITRATE_ULTRA)',
+        type: 'select',
+        defaultValue: 'ULTRA',
+        options: ['ULTRA', 'HIGHBITRATE_ULTRA', 'HIGH', 'MEDIUM', 'DENOISE_ULTRA', 'DEBLUR_ULTRA'],
+      },
+      {
+        key: 'engine',
+        label: '执行引擎 (推荐 standalone 免 ComfyUI 流式)',
+        type: 'select',
+        defaultValue: 'standalone',
+        options: ['standalone', 'comfyui'],
+      },
+      {
+        key: 'codec',
+        label: '硬件编码格式',
+        type: 'select',
+        defaultValue: 'hevc_10bit',
+        options: ['hevc_10bit', 'h264'],
+      },
+    ],
+  },
+  {
     id: 'minimax-h3-image/t2i',
     name: 'MiniMax-H3 4MP 旗舰高清文生图',
     family: 'MiniMax-H3-Image',
     category: 'image',
     technicalEngine: 'MiniMax-H3-Image INT8-ConvRot · Qwen3-VL-32B + Qwen3.5-9B PE (2560×1440 4MP)',
-    defaultBackend: 'local_gpu',
+    defaultBackend: 'colab_live',
     vramRequiredGb: 22,
-    tags: ['4MP 场景空镜', '角色定妆照', 'Qwen3.5 PE 扩写', '双端兼容'],
+    tags: ['纯云端原生可跑', '4MP 场景空镜', '角色定妆照', 'Qwen3.5 PE 扩写'],
     backingTemplateId: 'tpl_minimax_h3_image_t2i',
     supportsLoras: true,
     description:
-      '生成 2560×1440 (4MP) 电影级无人空镜场景资产与角色原设定妆照，内置 Qwen3.5-9B 提示词增强，供后续打包 RefPack 与 Master Reframe 重取景。',
+      '生成 2560×1440 (4MP) 电影级无人空镜场景资产与角色原设定妆照，权重已封存至云端统一胶囊，纯 Colab 无本地机器即可原生直跑。',
     paramsSchema: [
       {
         key: 'prompt',
@@ -347,9 +409,9 @@ export const H3_MODELS: H3ModelSpec[] = [
     family: 'MiniMax-H3-Image',
     category: 'image',
     technicalEngine: 'MiniMax-H3-Image Multi-Ref Edit · <Picture 1..6> Master Reframe (2560×1440 4MP)',
-    defaultBackend: 'local_gpu',
+    defaultBackend: 'colab_live',
     vramRequiredGb: 22,
-    tags: ['Master Reframe', '多图锁人锁景', '空间防穿帮首帧', '道具状态演进'],
+    tags: ['纯云端原生可跑', 'Master Reframe', '多图锁人锁景', '空间防穿帮首帧'],
     backingTemplateId: 'tpl_minimax_h3_image_edit',
     supportsLoras: true,
     description:
@@ -379,13 +441,13 @@ export const H3_MODELS: H3ModelSpec[] = [
     family: 'VoxCPM2 Audio',
     category: 'audio',
     technicalEngine: 'OpenBMB VoxCPM2 · 48kHz Voice Design / Controllable / Zero-Shot Ultimate Clone',
-    defaultBackend: 'local_gpu',
+    defaultBackend: 'colab_live',
     vramRequiredGb: 8,
-    tags: ['角色捏声线', '零样本克隆', '48kHz 纯净干声', '声纹 RefPack 源'],
+    tags: ['纯云端原生可跑', '角色捏声线', '零样本克隆', '48kHz 声纹源'],
     backingTemplateId: 'tpl_voxcpm2_tts',
     supportsLoras: false,
     description:
-      '支持 voice_design（纯文字描述年龄/腔调捏出原创角色音色）、ultimate（3–5 秒参考音频零样本高保真克隆）与 controllable（情绪语气控制），直出 48kHz WAV 供打包角色 audio 声纹 RefPack。',
+      '支持 voice_design（纯文字捏出原创角色音色）、ultimate（3–5 秒参考音频零样本克隆）与 controllable（情绪语气控制），云端统一胶囊已内置权重，直出 48kHz WAV 供编码角色 audio 声纹包。',
     paramsSchema: [
       {
         key: 'text',
@@ -416,13 +478,13 @@ export const H3_MODELS: H3ModelSpec[] = [
     family: 'ACE-Step 1.5',
     category: 'audio',
     technicalEngine: 'ACE-Step 1.5 Turbo AIO · TextEncodeAceStepAudio1.5 + 8-Step Spectrum Synthesis',
-    defaultBackend: 'local_gpu',
+    defaultBackend: 'colab_live',
     vramRequiredGb: 10,
-    tags: ['电影配乐 BGM', '器乐氛围', '人声主题曲', 'BPM/调式可控'],
+    tags: ['纯云端原生可跑', '电影配乐 BGM', '器乐氛围', 'BPM/调式可控'],
     backingTemplateId: 'tpl_acestep_15_music',
     supportsLoras: false,
     description:
-      '面向影视场次的情绪配乐（Score）与主题歌生成引擎：支持乐器编制/风格 Tags、纯器乐 [instrumental] 或多语种歌词、BPM 与调式精准锁定，8 步极速输出高音质 MP3。',
+      '面向影视场次的情绪配乐（Score）与主题歌生成引擎：云端统一胶囊已内置 AIO 权重，支持乐器编制/风格 Tags、纯器乐 [instrumental] 或多语种歌词、BPM 与调式精准锁定。',
     paramsSchema: [
       {
         key: 'tags',
@@ -465,7 +527,7 @@ export const H3_TEMPLATES: H3TemplateSpec[] = [
   {
     id: 'tpl_minimax_h3_obvpm_upscale',
     name: 'OBVPM v5 2× Detail-v1 零色斑真 2K 联合直解',
-    category: '① 视频 · OBVPM v5 2K 母带',
+    category: '① 视频 · Stage 2 真 2K 母带',
     family: 'OBVPM v5',
     description:
       'H3JointLatent 合并整条 .mctx 时间轴 + MiniMax-H3-X2-Detail-v1 2× PixelShuffle 直出 2560×1408 真 2K 10-bit BT.709 成片母带。',
@@ -479,14 +541,30 @@ export const H3_TEMPLATES: H3TemplateSpec[] = [
     targetRuntime: 'colab_cuda_g4',
   },
   {
+    id: 'tpl_nvidia_rtx_vsr_upscale',
+    name: 'NVIDIA RTX VSR 末端极速视频超分 (2× ULTRA / 4K)',
+    category: '⑤ 超分 · Stage 3 RTX VSR 末端放大',
+    family: 'NVIDIA RTX VSR',
+    description:
+      '默认免 ComfyUI 独立流式运行（nvvfx.VideoSuperRes scale=2, quality=ULTRA + NVENC + 原声直通），亦兼容 LoadVideo -> GetVideoComponents -> RTXVideoSuperResolution -> CreateVideo -> SaveVideo 5 节点图。',
+    stepsCount: 5,
+    defaultPolicy: 'colab_live',
+    tags: ['RTX VSR 1.8.3', '免 ComfyUI 流式', '2× ULTRA', '4K/5K 零幻觉'],
+    coldStartCapsuleId: UNIFIED_CAPSULE.capsuleId,
+    estimatedBootSec: UNIFIED_CAPSULE.bootSec,
+    weightGb: UNIFIED_CAPSULE.weightGb,
+    preloadModelsCount: UNIFIED_CAPSULE.models.length,
+    targetRuntime: 'colab_cuda_g4',
+  },
+  {
     id: 'tpl_minimax_h3_image_t2i',
     name: 'MiniMax-H3 4MP 场景空镜与角色定妆文生图',
     category: '② 生图 · 4MP 资产定妆',
     family: 'MiniMax-H3-Image',
     description:
-      '2560×1440 (4MP) 无人场景空镜与角色服装三视图/定妆照生成，内置 Qwen3.5-9B 提示词扩写。',
+      '2560×1440 (4MP) 无人场景空镜与角色服装三视图/定妆照生成，云端统一胶囊原生直跑。',
     stepsCount: 6,
-    defaultPolicy: 'local_gpu',
+    defaultPolicy: 'colab_live',
     tags: ['4MP 文生图', 'Qwen3.5 PE', '场景空镜', '角色定妆'],
     coldStartCapsuleId: UNIFIED_CAPSULE.capsuleId,
     estimatedBootSec: UNIFIED_CAPSULE.bootSec,
@@ -502,7 +580,7 @@ export const H3_TEMPLATES: H3TemplateSpec[] = [
     description:
       '以主宽画 <Picture 1> + 角色定妆图 <Picture 2..6> 重取景切近景、过肩镜头（OTS）与道具状态演进，彻底消除跨机位空间穿帮。',
     stepsCount: 6,
-    defaultPolicy: 'local_gpu',
+    defaultPolicy: 'colab_live',
     tags: ['Master Reframe', '多图融合', '空间防穿帮', '首帧定稿'],
     coldStartCapsuleId: UNIFIED_CAPSULE.capsuleId,
     estimatedBootSec: UNIFIED_CAPSULE.bootSec,
@@ -518,7 +596,7 @@ export const H3_TEMPLATES: H3TemplateSpec[] = [
     description:
       '文本捏声线 (voice_design)、零样本干声克隆 (ultimate) 与情绪语气控制 (controllable)，生成 48kHz 纯净角色干声供编码 audio 声纹包。',
     stepsCount: 20,
-    defaultPolicy: 'local_gpu',
+    defaultPolicy: 'colab_live',
     tags: ['VoxCPM2', '声音设计', '零样本克隆', '48kHz WAV'],
     coldStartCapsuleId: UNIFIED_CAPSULE.capsuleId,
     estimatedBootSec: UNIFIED_CAPSULE.bootSec,
@@ -534,7 +612,7 @@ export const H3_TEMPLATES: H3TemplateSpec[] = [
     description:
       '8 步极速生成贴合场次情绪的器乐配乐（[instrumental]）或带词歌曲，支持曲风编制 Tags、BPM 与调式控制。',
     stepsCount: 8,
-    defaultPolicy: 'local_gpu',
+    defaultPolicy: 'colab_live',
     tags: ['ACE-Step 1.5', '电影配乐', '人声歌曲', 'V0 MP3'],
     coldStartCapsuleId: UNIFIED_CAPSULE.capsuleId,
     estimatedBootSec: UNIFIED_CAPSULE.bootSec,
@@ -561,6 +639,21 @@ export const H3_DEPLOYMENTS: H3DeploymentSpec[] = [
     note: 'SweetsmileV2 9步 + Sol-Attn + RefPacks (.mctx/.cond) & 2× Detail-v1 真 2K 直解。',
   },
   {
+    id: 'dep_rtx_vsr_upscale',
+    name: 'NVIDIA RTX VSR 末端 2× ULTRA 极速视频超分端点',
+    slug: 'nvidia-rtx-vsr-upscale-prod',
+    modelId: 'nvidia-rtx/vsr-upscale',
+    status: 'active',
+    endpoint: '/deployments/dep_rtx_vsr_upscale/inference',
+    invocations24h: 0,
+    p95Ms: 12000,
+    computePolicy: 'colab_tier',
+    colabGpuTier: 'L4',
+    estimatedVramGb: 4,
+    modality: 'video',
+    note: '免 ComfyUI 独立流式 nvvfx.VideoSuperRes (scale=2, ULTRA / HIGHBITRATE_ULTRA) + NVENC + 原声无损保留。',
+  },
+  {
     id: 'dep_h3_image_reframe',
     name: 'MiniMax-H3 4MP 生图与 Master Reframe 端点',
     slug: 'minimax-h3-image-suite',
@@ -569,11 +662,11 @@ export const H3_DEPLOYMENTS: H3DeploymentSpec[] = [
     endpoint: '/deployments/dep_h3_image_reframe/inference',
     invocations24h: 0,
     p95Ms: 8200,
-    computePolicy: 'local_first_overflow_colab',
+    computePolicy: 'colab_tier',
     colabGpuTier: 'G4',
     estimatedVramGb: 22,
     modality: 'image',
-    note: '2560×1440 4MP 场景/定妆文生图与 <Picture 1..6> 主宽画重取景首帧定稿。',
+    note: '2560×1440 4MP 场景/定妆文生图与 <Picture 1..6> 主宽画重取景首帧定稿（纯 Colab 云端原生就绪）。',
   },
   {
     id: 'dep_voxcpm2_voice',
@@ -584,11 +677,11 @@ export const H3_DEPLOYMENTS: H3DeploymentSpec[] = [
     endpoint: '/deployments/dep_voxcpm2_voice/inference',
     invocations24h: 0,
     p95Ms: 4200,
-    computePolicy: 'local_first_overflow_colab',
+    computePolicy: 'colab_tier',
     colabGpuTier: 'L4',
     estimatedVramGb: 8,
     modality: 'audio',
-    note: '支持 voice_design 原创捏声线与 ultimate 参考音频零样本克隆，直出 48kHz WAV。',
+    note: '支持 voice_design 原创捏声线与 ultimate 参考音频零样本克隆，直出 48kHz WAV（纯 Colab 云端原生就绪）。',
   },
   {
     id: 'dep_acestep_score',
@@ -599,11 +692,11 @@ export const H3_DEPLOYMENTS: H3DeploymentSpec[] = [
     endpoint: '/deployments/dep_acestep_score/inference',
     invocations24h: 0,
     p95Ms: 5500,
-    computePolicy: 'local_first_overflow_colab',
+    computePolicy: 'colab_tier',
     colabGpuTier: 'L4',
     estimatedVramGb: 10,
     modality: 'audio',
-    note: '8 步生成场次情绪配乐 BGM 与主题曲，支持 BPM、调式与器乐编制锁定。',
+    note: '8 步生成场次情绪配乐 BGM 与主题曲，支持 BPM、调式与器乐编制锁定（纯 Colab 云端原生就绪）。',
   },
 ];
 
@@ -622,15 +715,27 @@ export const H3_DIRECTOR_CAPSULES: H3DirectorCapsuleSpec[] = [
   },
   {
     id: 'video.obvpm_upscale_2k',
-    name: 'OBVPM v5 · 2× Detail-v1 零色斑真 2K 联合直解胶囊',
+    name: 'OBVPM v5 · Stage 2 2× Detail-v1 真 2K 联合直解胶囊',
     version: '5.0.0',
     category: 'video',
     modality: 'video',
     backingTarget: 'minimax-h3-obvpm/upscale',
-    description: '无缝拼合整条 .mctx 时间轴并经 MiniMax-H3-X2-Detail-v1 2× PixelShuffle 直出 2560×1408 10-bit BT.709 真 2K 母带。',
+    description: '无缝拼合整条 .mctx 时间轴并经 MiniMax-H3-X2-Detail-v1 2× PixelShuffle 直出 2560×1408 真 2K 母带。',
     entryTool: 'studio_film_upscale',
     defaults: { preset: 'upscale_detail_vae_2x_clean', crf: 12 },
-    parameters: ['project', 'branch', 'preset', 'crf'],
+    parameters: ['project', 'branch', 'preset', 'crf', 'rtxVsrPostprocess'],
+  },
+  {
+    id: 'video.rtx_vsr_upscale',
+    name: 'NVIDIA RTX VSR · Stage 3 末端独立极速视频超分胶囊',
+    version: '1.8.3',
+    category: 'video',
+    modality: 'video',
+    backingTarget: 'nvidia-rtx/vsr-upscale',
+    description: '免 ComfyUI 独立流式 RTX Tensor Core 视频超分 (scale=2, quality=ULTRA / HIGHBITRATE_ULTRA) + 硬件 NVENC + 原声无损保留。',
+    entryTool: 'studio_rtx_vsr_upscale',
+    defaults: { resize_type: 'scale by multiplier', scale: 2.0, quality: 'ULTRA', engine: 'standalone', codec: 'hevc_10bit', crf: 14 },
+    parameters: ['source_video', 'resize_type', 'scale', 'width', 'height', 'quality', 'engine', 'codec', 'crf'],
   },
   {
     id: 'image.generate',

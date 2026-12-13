@@ -583,6 +583,113 @@ export class BackendRegistry {
       await colabEngine.setKeepAlive(runtime.endpoint, true).catch(() => {});
     }
 
+    // Standalone Streaming NVIDIA RTX Video Super Resolution (`engine !== 'comfyui'`) — runs directly without ComfyUI!
+    const rtxVsrNode = Object.values(workflowGraph).find(
+      (n) => n && typeof n === 'object' && n.class_type === 'RTXVideoSuperResolution',
+    );
+    const rtxMeta =
+      ((rtxVsrNode?._meta as Record<string, unknown> | undefined)?.rtx_vsr_options as
+        | Record<string, unknown>
+        | undefined) || {};
+    const loadVidNode = Object.values(workflowGraph).find(
+      (n) => n && typeof n === 'object' && n.class_type === 'LoadVideo',
+    );
+    const isMockColab = Boolean(process.env.DIRECTOR_COLAB_BASE_URL?.includes('127.0.0.1'));
+
+    if (rtxVsrNode && String(rtxMeta.engine || 'standalone') !== 'comfyui' && !isMockColab) {
+      const promptId = `colab-rtxvsr-${crypto.randomUUID().slice(0, 10)}`;
+      const loadFile = String(
+        ((loadVidNode?.inputs as Record<string, unknown> | undefined)?.file as string | undefined) ||
+          rtxMeta.source_video ||
+          '',
+      ).trim();
+      const prefix = String(rtxMeta.filename_prefix || 'rtx_vsr')
+        .replace(/\/+/g, '_')
+        .replace(/[^A-Za-z0-9._-]+/g, '_');
+      const outFilename = `${prefix}_${promptId.slice(-6)}.mp4`;
+
+      options?.onProgress?.(
+        20,
+        `Colab ${runtime.accelerator} 正在执行独立流式 RTX VSR (${String(rtxMeta.quality || 'ULTRA')}) 视频超分...`,
+      );
+
+      const vsrRes = await colabEngine.executeRtxVsrOnRuntime(runtime.endpoint, {
+        sourceVideo: loadFile,
+        resizeType:
+          rtxMeta.resize_type === 'target dimensions' ? 'target dimensions' : 'scale by multiplier',
+        scale: Number(rtxMeta.scale ?? 2.0),
+        width: Number(rtxMeta.width ?? 3840),
+        height: Number(rtxMeta.height ?? 2160),
+        quality: String(rtxMeta.quality || 'ULTRA'),
+        strength: Number(rtxMeta.strength ?? 1.0),
+        imageEncoding: String(rtxMeta.image_encoding || '8-bit RGB'),
+        codec: rtxMeta.codec === 'h264' ? 'h264' : 'hevc_10bit',
+        crf: Number(rtxMeta.crf ?? 14),
+        outFilename,
+      });
+
+      if (!vsrRes.ok) {
+        return {
+          promptId,
+          backendId: 'colab-cloud',
+          backendName: `Colab ${runtime.accelerator} · RTX VSR`,
+          status: 'failed',
+          artifacts: [],
+          error: `Colab RTX VSR 超分失败: ${vsrRes.error || '未知错误'}`,
+        };
+      }
+
+      const finalized = await colabEngine.finalizeColabArtifactOnDrive(
+        runtime.endpoint,
+        outFilename,
+        'video/mp4',
+      );
+      let thumbPath: string | undefined;
+      if (finalized.thumbBytes && finalized.thumbBytes.byteLength > 0) {
+        const thumbsDir = await ensurePrivateDir(
+          path.join(resolvePluginDataDir(), 'workspace', '.thumbs'),
+          0o700,
+        );
+        thumbPath = path.join(thumbsDir, `colab_${promptId.slice(-8)}_rtxvsr.jpg`);
+        await fs.writeFile(thumbPath, finalized.thumbBytes);
+      }
+
+      const artifact = {
+        filename: outFilename,
+        subfolder: '',
+        type: 'output',
+        storageLocation: 'google_drive' as const,
+        thumbPath,
+        openUrl: finalized.openUrl,
+        driveFileId: finalized.driveFileId,
+        drivePath: finalized.drivePath,
+        accountEmail: finalized.accountEmail,
+        sizeBytes: finalized.sizeBytes,
+        mimeType: 'video/mp4',
+        viewUrl: finalized.openUrl,
+      };
+      options?.onProgress?.(
+        100,
+        `RTX VSR 超分完成 (${vsrRes.inputWidth}×${vsrRes.inputHeight} -> ${vsrRes.outputWidth}×${vsrRes.outputHeight} @ ${vsrRes.throughputFps} fps) 并直存 Google Drive`,
+      );
+      return {
+        promptId,
+        backendId: 'colab-cloud',
+        backendName: `Colab ${runtime.accelerator} · RTX VSR (${vsrRes.encoderUsed})`,
+        status: 'succeeded',
+        artifacts: [artifact],
+        primaryStorageLocation: 'google_drive',
+        primaryThumbPath: thumbPath,
+        primaryOpenUrl: finalized.openUrl,
+        primaryDriveFileId: finalized.driveFileId,
+        primaryDrivePath: finalized.drivePath,
+        primaryAccountEmail: finalized.accountEmail,
+        primarySizeBytes: finalized.sizeBytes,
+        primaryViewUrl: finalized.openUrl,
+        rawOutputs: { rtxVsr: vsrRes },
+      };
+    }
+
     if (runtime.comfyStatus !== 'ready') {
       options?.onProgress?.(10, `正在冷启动并核验 Colab (${runtime.accelerator}) ComfyUI (:8188)...`);
       const booted = await colabEngine.bootComfyUiOnRuntime(runtime.endpoint, { autoMountDrive: true });

@@ -321,6 +321,110 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
   const slots = normalizeRefPackSlots(opts.refPacks);
 
   // ==========================================================================
+  // Pillar 5: NVIDIA RTX Video Super Resolution (`nvidia-rtx/vsr-upscale`)
+  // Default Engine: `standalone` (direct streaming `nvvfx.VideoSuperRes` + NVENC,
+  // zero ComfyUI full-video tensor bottleneck, <1.5GB VRAM, lossless audio mux).
+  // ComfyUI Graph: `LoadVideo -> GetVideoComponents -> RTXVideoSuperResolution -> CreateVideo -> SaveVideo`
+  // ==========================================================================
+  if (
+    effectiveId === 'nvidia-rtx/vsr-upscale' ||
+    opts.templateId === 'tpl_nvidia_rtx_vsr_upscale' ||
+    effectiveId.includes('rtx/vsr')
+  ) {
+    const sourceVideo = String(
+      params.source_video ?? params.sourceVideo ?? params.video ?? params.file ?? '',
+    ).trim();
+    const rawResizeType = String(params.resize_type ?? params.resizeType ?? 'scale by multiplier').trim();
+    const resizeType =
+      rawResizeType === 'target dimensions' ? 'target dimensions' : 'scale by multiplier';
+    const scale = Math.max(1.0, Math.min(4.0, Number(params.scale ?? 2.0)));
+    const targetWidth = Math.max(64, Math.min(8192, Math.round(Number(params.width ?? 3840) / 8) * 8));
+    const targetHeight = Math.max(64, Math.min(8192, Math.round(Number(params.height ?? 2160) / 8) * 8));
+    const quality = String(params.quality ?? 'ULTRA').trim().toUpperCase() || 'ULTRA';
+    const strength = Math.max(0.0, Math.min(1.0, Number(params.strength ?? 1.0)));
+    const imageEncoding =
+      String(params.image_encoding ?? params.imageEncoding ?? '8-bit RGB').includes('10-bit')
+        ? '10-bit RGB (RGB10A2)'
+        : '8-bit RGB';
+    const engine =
+      String(params.engine ?? 'standalone').trim().toLowerCase() === 'comfyui'
+        ? 'comfyui'
+        : 'standalone';
+    const codec =
+      String(params.codec ?? 'hevc_10bit').trim().toLowerCase() === 'h264' ? 'h264' : 'hevc_10bit';
+    const crf = Math.max(0, Math.min(40, Math.round(Number(params.crf ?? 14))));
+
+    const resizePayload =
+      resizeType === 'target dimensions'
+        ? { resize_type: 'target dimensions', width: targetWidth, height: targetHeight }
+        : { resize_type: 'scale by multiplier', scale };
+
+    const rtxVsrGraph: Record<string, Record<string, unknown>> = {
+      '1': {
+        class_type: 'LoadVideo',
+        inputs: { file: sourceVideo || 'input.mp4' },
+        _meta: { title: 'Load Video' },
+      },
+      '2': {
+        class_type: 'GetVideoComponents',
+        inputs: { video: ['1', 0] },
+        _meta: { title: 'Get Video Components (Frames + Audio + FPS)' },
+      },
+      '3': {
+        class_type: 'RTXVideoSuperResolution',
+        inputs: {
+          images: ['2', 0],
+          resize_type: resizePayload,
+          quality,
+          strength,
+          image_encoding: imageEncoding,
+        },
+        _meta: {
+          title: `RTX Video Super Resolution (${resizeType === 'scale by multiplier' ? `${scale}×` : `${targetWidth}×${targetHeight}`} · ${quality})`,
+          rtx_vsr_options: {
+            engine,
+            source_video: sourceVideo,
+            resize_type: resizeType,
+            scale,
+            width: targetWidth,
+            height: targetHeight,
+            quality,
+            strength,
+            image_encoding: imageEncoding,
+            codec,
+            crf,
+            filename_prefix: prefix,
+          },
+        },
+      },
+      '4': {
+        class_type: 'CreateVideo',
+        inputs: { images: ['3', 0], audio: ['2', 1], fps: ['2', 2] },
+        _meta: { title: 'Create Video' },
+      },
+      '5': {
+        class_type: 'SaveVideo',
+        inputs: {
+          video: ['4', 0],
+          filename_prefix: prefix,
+          format: 'auto',
+          codec: 'auto',
+        },
+        _meta: { title: 'Save Video' },
+      },
+    };
+
+    return {
+      workflow: rtxVsrGraph,
+      digest: computeWorkflowDigest(rtxVsrGraph),
+      modality: 'video',
+      seedUsed: seed,
+      targetName: catalogModel?.name || 'NVIDIA RTX VSR 末端极速视频超分',
+      vramRequiredGb: catalogModel?.vramRequiredGb ?? 4,
+    };
+  }
+
+  // ==========================================================================
   // Pillar 1B: OBVPM Stage 2 2K Joint Master Upscale (`minimax-h3-obvpm/upscale`)
   // Default: `upscale_detail_vae_2x_clean` (2× Detail-v1 PixelShuffle Direct 2K, 0 steps)
   // Optional: `upscale_refine_10step` (3D Latent Upscaler V2 + 10-step res_multistep)

@@ -2453,8 +2453,9 @@ export class ColabEngine {
       '    uv_bin = shutil.which("uv")',
       '    has_wh = wheelhouse_dir.is_dir() and any(wheelhouse_dir.glob("*.whl"))',
       '    if has_wh:',
-      '        cmd_sage = [uv_bin, "pip", "install", "--system", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", "sageattention==1.0.6"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", "sageattention==1.0.6"]',
-      '        subprocess.run(cmd_sage, check=False, timeout=45)',
+      '        for pkg_spec in ("sageattention==1.0.6", "nvidia-vfx==0.2.0.0", "voxcpm", "soundfile"):',
+      '            cmd_pkg = [uv_bin, "pip", "install", "--system", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", pkg_spec] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheelhouse_dir), "--no-deps", pkg_spec]',
+      '            subprocess.run(cmd_pkg, check=False, timeout=60)',
       '    req_files = [comfy_dir / "requirements.txt"] + sorted((comfy_dir / "custom_nodes").glob("*/requirements.txt"))',
       '    skip_p = ("torch", "torchvision", "torchaudio", "triton")',
       '    filtered = []',
@@ -2533,7 +2534,9 @@ export class ColabEngine {
       '    except Exception:',
       '        pass',
       '    log_fp = open("/tmp/director_comfy_8188.log", "a")',
-      '    subprocess.Popen(launch_args, cwd=str(comfy_dir), stdout=log_fp, stderr=log_fp, start_new_session=True)',
+      '    comfy_env = dict(os.environ)',
+      '    comfy_env["__NV_SIGNED_LOAD_CHECK"] = "none"',
+      '    subprocess.Popen(launch_args, cwd=str(comfy_dir), env=comfy_env, stdout=log_fp, stderr=log_fp, start_new_session=True)',
       '    ready = False',
       '    for _ in range(55):',
       '        time.sleep(2)',
@@ -2563,6 +2566,239 @@ export class ColabEngine {
       comfyStatus: 'failed',
       comfyError: errLine || res.error || 'ComfyUI (:8188) 冷启动未就绪，请检查 Drive 胶囊路径或实例日志。',
     });
+  }
+
+  /**
+   * Standalone Streaming NVIDIA RTX Video Super Resolution (`nvidia-vfx 0.2.0.0`, `nvvfx.VideoSuperRes`)
+   * directly on a Colab GPU runtime — bypasses ComfyUI full-clip tensor memory limits, preserves original
+   * audio (`-c:a copy`), encodes via hardware NVENC, and writes directly to mounted Google Drive.
+   */
+  async executeRtxVsrOnRuntime(
+    endpoint: string,
+    options: {
+      sourceVideo: string;
+      resizeType?: 'scale by multiplier' | 'target dimensions';
+      scale?: number;
+      width?: number;
+      height?: number;
+      quality?: string;
+      strength?: number;
+      imageEncoding?: string;
+      codec?: 'hevc_10bit' | 'h264';
+      crf?: number;
+      outFilename: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    outFilename: string;
+    inputWidth?: number;
+    inputHeight?: number;
+    outputWidth?: number;
+    outputHeight?: number;
+    frames?: number;
+    fps?: number;
+    elapsedSec?: number;
+    throughputFps?: number;
+    encoderUsed?: string;
+    error?: string;
+  }> {
+    const session = await this.ensureFreshSession(endpoint);
+    if (session.driveStatus !== 'mounted') {
+      await this.mountDriveOnRuntime(endpoint).catch(() => {});
+    }
+    const cfg = await this.getConfig();
+    const rootDir = cfg.driveRootPath.replace(/\/+$/, '');
+
+    const py = [
+      'import json, os, pathlib, shutil, subprocess, sys',
+      `root_dir = pathlib.Path(${JSON.stringify(rootDir)})`,
+      `opts = json.loads(${JSON.stringify(JSON.stringify(options))})`,
+      'py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"',
+      'wh_dir = next((p for p in (root_dir / f"wheelhouse_{py_tag}", root_dir / "wheelhouse_py313", root_dir / "wheelhouse_py312") if p.is_dir()), None)',
+      'try:',
+      '    import nvvfx as _chk_vfx',
+      'except Exception:',
+      '    uv_bin = shutil.which("uv")',
+      '    installed = False',
+      '    if wh_dir and any(wh_dir.glob("nvidia_vfx*.whl")):',
+      '        cmd = [uv_bin, "pip", "install", "--system", "-q", "--no-index", "--find-links", str(wh_dir), "--no-deps", "nvidia-vfx==0.2.0.0"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wh_dir), "--no-deps", "nvidia-vfx==0.2.0.0"]',
+      '        installed = subprocess.run(cmd, check=False, timeout=90).returncode == 0',
+      '    if not installed:',
+      '        cmd = [uv_bin, "pip", "install", "--system", "-q", "--extra-index-url", "https://pypi.nvidia.com", "nvidia-vfx==0.2.0.0"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "--extra-index-url", "https://pypi.nvidia.com", "nvidia-vfx==0.2.0.0"]',
+      '        subprocess.run(cmd, check=True, timeout=180)',
+      '',
+      'worker_code = """',
+      'import json, os, pathlib, subprocess, sys, time',
+      'import numpy as np, torch, nvvfx',
+      'opts = json.loads(sys.argv[1])',
+      'root_dir = pathlib.Path(sys.argv[2])',
+      'raw_src = str(opts.get("sourceVideo") or "").strip()',
+      'if not raw_src:',
+      '    raise RuntimeError("RTX VSR 需要提供 source_video (源视频路径或前序任务 ID)")',
+      'cands = [',
+      '    pathlib.Path(raw_src),',
+      '    pathlib.Path("/content/drive") / raw_src.lstrip("/"),',
+      '    pathlib.Path("/content/drive/MyDrive") / raw_src.lstrip("/"),',
+      '    root_dir / raw_src.lstrip("/"),',
+      '    root_dir / "outputs" / raw_src.lstrip("/"),',
+      '    pathlib.Path("/content/ComfyUI/input") / raw_src.lstrip("/"),',
+      '    pathlib.Path("/content/ComfyUI/output") / raw_src.lstrip("/"),',
+      ']',
+      'src_path = next((p for p in cands if p.is_file()), None)',
+      'if src_path is None and (root_dir / "outputs").is_dir():',
+      '    base = pathlib.Path(raw_src).name',
+      '    hits = sorted((root_dir / "outputs").rglob(base), key=lambda p: p.stat().st_mtime, reverse=True)',
+      '    if hits: src_path = hits[0]',
+      'if src_path is None or not src_path.is_file():',
+      '    raise FileNotFoundError(f"在 Colab / Google Drive 中未找到待超分视频: {raw_src}")',
+      '',
+      'probe = json.loads(subprocess.check_output([',
+      '    "ffprobe", "-v", "error", "-select_streams", "v:0",',
+      '    "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames",',
+      '    "-of", "json", str(src_path)',
+      '], text=True))',
+      'st = (probe.get("streams") or [{}])[0]',
+      'in_w = int(st.get("width") or 0)',
+      'in_h = int(st.get("height") or 0)',
+      'if in_w <= 0 or in_h <= 0:',
+      '    raise RuntimeError(f"无法读取视频分辨率: {src_path}")',
+      'fps_str = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "24/1")',
+      'if fps_str in ("0/0", "0", ""):',
+      '    fps_str = "24/1"',
+      'if "/" in fps_str:',
+      '    n, d = fps_str.split("/", 1)',
+      '    fps_val = float(n) / max(1.0, float(d))',
+      'else:',
+      '    fps_val = float(fps_str)',
+      '',
+      'q_name = str(opts.get("quality") or "ULTRA").upper()',
+      'if q_name not in nvvfx.QualityLevel.__members__:',
+      '    q_name = "ULTRA"',
+      'resize_type = str(opts.get("resizeType") or "scale by multiplier")',
+      'if q_name.startswith(("DENOISE_", "DEBLUR_")):',
+      '    out_w, out_h = in_w, in_h',
+      'elif resize_type == "target dimensions":',
+      '    out_w = max(64, round(int(opts.get("width") or in_w * 2) / 8) * 8)',
+      '    out_h = max(64, round(int(opts.get("height") or in_h * 2) / 8) * 8)',
+      'else:',
+      '    sc = max(1.0, min(4.0, float(opts.get("scale") or 2.0)))',
+      '    out_w = max(64, round((in_w * sc) / 8) * 8)',
+      '    out_h = max(64, round((in_h * sc) / 8) * 8)',
+      '',
+      'out_dir = (root_dir / "outputs") if (root_dir / "outputs").is_dir() else pathlib.Path("/content/ComfyUI/output")',
+      'out_dir.mkdir(parents=True, exist_ok=True)',
+      'out_path = out_dir / str(opts["outFilename"])',
+      'crf = max(0, min(40, int(opts.get("crf") or 14)))',
+      'want_hevc = str(opts.get("codec") or "hevc_10bit") != "h264" or out_w > 4096 or out_h > 4096',
+      'enc_candidates = (',
+      '    [("hevc_nvenc", ["-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", str(crf), "-pix_fmt", "p010le", "-tag:v", "hvc1"]),',
+      '     ("libx265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"])]',
+      '    if want_hevc else',
+      '    [("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", str(crf), "-pix_fmt", "yuv420p"]),',
+      '     ("libx264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p"])]',
+      ')',
+      'chosen_enc, chosen_args = enc_candidates[-1]',
+      'for ename, eargs in enc_candidates:',
+      '    chk = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.04", *eargs, "-f", "null", "-"], capture_output=True)',
+      '    if chk.returncode == 0:',
+      '        chosen_enc, chosen_args = ename, eargs',
+      '        break',
+      '',
+      'strength = max(0.0, min(1.0, float(opts.get("strength") ?? 1.0)))' .replace('??', 'if opts.get("strength") is not None else'),
+      'use_10bit = "10-bit" in str(opts.get("imageEncoding") or "")',
+      'enc_mode = nvvfx.ImageEncoding.RGB10A2 if use_10bit else nvvfx.ImageEncoding.RGB8',
+      'frame_bytes = in_w * in_h * 3',
+      'stream_ptr = torch.cuda.current_stream().cuda_stream',
+      't0 = time.time()',
+      'frames_done = 0',
+      'dec_p = subprocess.Popen([',
+      '    "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src_path),',
+      '    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"',
+      '], stdout=subprocess.PIPE)',
+      'enc_p = subprocess.Popen([',
+      '    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",',
+      '    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", fps_str, "-i", "-",',
+      '    "-i", str(src_path), "-map", "0:v:0", "-map", "1:a?",',
+      '    *chosen_args,',
+      '    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",',
+      '    "-c:a", "copy", "-movflags", "+faststart", str(out_path)',
+      '], stdin=subprocess.PIPE, stderr=subprocess.PIPE)',
+      '',
+      'with nvvfx.VideoSuperRes(quality=nvvfx.QualityLevel[q_name], strength=strength, device=0, image_encoding=enc_mode) as sr:',
+      '    sr.output_width = out_w',
+      '    sr.output_height = out_h',
+      '    sr.load()',
+      '    while True:',
+      '        buf = dec_p.stdout.read(frame_bytes)',
+      '        if not buf or len(buf) < frame_bytes:',
+      '            break',
+      '        t_in = torch.frombuffer(bytearray(buf), dtype=torch.uint8).reshape(in_h, in_w, 3).to(device="cuda", dtype=torch.float32).div_(255.0)',
+      '        if use_10bit:',
+      '            rgb10 = t_in.clamp(0.0, 1.0).mul(1023.0).round().to(torch.int32)',
+      '            packed = (rgb10[..., 0] | (rgb10[..., 1] << 10) | (rgb10[..., 2] << 20) | -1073741824).view(torch.uint32).contiguous()',
+      '            dl_out = sr.run(packed, stream_ptr=stream_ptr).image',
+      '            p_out = torch.from_dlpack(dl_out).clone().view(torch.int32)',
+      '            r = p_out.bitwise_and(0x3FF); g = p_out.bitwise_right_shift(10).bitwise_and(0x3FF); b = p_out.bitwise_right_shift(20).bitwise_and(0x3FF)',
+      '            u8 = torch.stack((r, g, b), dim=-1).to(torch.float32).mul_(255.0 / 1023.0).round().clamp_(0, 255).to(torch.uint8)',
+      '        else:',
+      '            chw = t_in.permute(2, 0, 1).contiguous()',
+      '            dl_out = sr.run(chw, stream_ptr=stream_ptr).image',
+      '            t_out = torch.from_dlpack(dl_out).clone()',
+      '            u8 = t_out.clamp(0.0, 1.0).mul_(255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous()',
+      '        enc_p.stdin.write(u8.cpu().numpy().tobytes())',
+      '        frames_done += 1',
+      '',
+      'dec_p.stdout.close(); dec_p.wait()',
+      'enc_p.stdin.close()',
+      'enc_err = enc_p.stderr.read().decode("utf-8", "replace")',
+      'rc = enc_p.wait()',
+      'if rc != 0 or not out_path.is_file():',
+      '    raise RuntimeError(f"FFmpeg NVENC 封装失败 (rc={rc}): {enc_err[-400:]}")',
+      'dt = max(0.01, time.time() - t0)',
+      'print("RTXVSR_RESULT=" + json.dumps({',
+      '    "ok": True,',
+      '    "outFilename": str(opts["outFilename"]),',
+      '    "inputWidth": in_w, "inputHeight": in_h,',
+      '    "outputWidth": out_w, "outputHeight": out_h,',
+      '    "frames": frames_done, "fps": round(fps_val, 3),',
+      '    "elapsedSec": round(dt, 2),',
+      '    "throughputFps": round(frames_done / dt, 2),',
+      '    "encoderUsed": chosen_enc,',
+      '}))',
+      '"""',
+      'env = dict(os.environ)',
+      'env["__NV_SIGNED_LOAD_CHECK"] = "none"',
+      'r = subprocess.run([sys.executable, "-c", worker_code, json.dumps(opts), str(root_dir)], env=env, capture_output=True)',
+      'sys.stdout.write(r.stdout.decode("utf-8", "replace"))',
+      'if r.returncode != 0:',
+      '    sys.stdout.write("\\nRTXVSR_ERR=" + r.stderr.decode("utf-8", "replace")[-600:] + "\\n")',
+    ].join('\n');
+
+    const res = await this.executePythonOnColab(endpoint, py, 1800);
+    const hitLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('RTXVSR_RESULT='));
+    if (hitLine) {
+      const parsed = JSON.parse(hitLine.slice('RTXVSR_RESULT='.length)) as Record<string, unknown>;
+      return {
+        ok: true,
+        outFilename: options.outFilename,
+        inputWidth: Number(parsed.inputWidth || 0),
+        inputHeight: Number(parsed.inputHeight || 0),
+        outputWidth: Number(parsed.outputWidth || 0),
+        outputHeight: Number(parsed.outputHeight || 0),
+        frames: Number(parsed.frames || 0),
+        fps: Number(parsed.fps || 24),
+        elapsedSec: Number(parsed.elapsedSec || 0),
+        throughputFps: Number(parsed.throughputFps || 0),
+        encoderUsed: String(parsed.encoderUsed || 'nvenc'),
+      };
+    }
+
+    const errLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('RTXVSR_ERR='));
+    return {
+      ok: false,
+      outFilename: options.outFilename,
+      error: errLine ? errLine.slice('RTXVSR_ERR='.length) : res.error || res.stdout.slice(-400) || 'RTX VSR 执行失败',
+    };
   }
 
   /**

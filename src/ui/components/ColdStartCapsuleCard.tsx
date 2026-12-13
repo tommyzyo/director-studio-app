@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Film, Image as ImageIcon, Layers, Mic, Music, Package, Sparkles } from 'lucide-react';
+import { CheckCircle2, Film, Image as ImageIcon, Layers, Maximize2, Mic, Music, Package, Sparkles } from 'lucide-react';
 import type { ColdStartState } from '../types';
 import { useI18n } from '../lib/i18n';
 
@@ -23,6 +23,8 @@ function pillarBadge(
       return { label: t('配音 VoxCPM2', 'TTS VOXCPM2'), tone: 'ok' };
     case 'music':
       return { label: t('配乐 ACE 1.5', 'MUSIC ACE 1.5'), tone: 'warn' };
+    case 'upscale':
+      return { label: t('末端超分 RTX VSR', 'RTX VSR 2× ULTRA'), tone: 'lime' };
     case 'shared':
       return { label: t('视频+生图共用', 'SHARED VLM'), tone: 'lime' };
     default:
@@ -174,6 +176,16 @@ export function ColdStartCapsuleCard({
                 {t(
                   '8 步极速生成场次情绪器乐配乐 ([instrumental]) 与人声主题曲，支持 BPM 与调式控制',
                   '8-Step Film Underscore & Vocal Song Synthesis with BPM/Key Control',
+                )}
+              </span>
+            </div>
+            <div className="ds-subcard ds-row" style={{ gap: 8, fontSize: 12, gridColumn: '1 / -1' }}>
+              <Maximize2 size={15} aria-hidden="true" />
+              <span>
+                <strong>{t('⑤ 末端原子放大 (NVIDIA RTX VSR 1.8.3)', '5. Terminal Upscale (NVIDIA RTX VSR)')}</strong>:{' '}
+                {t(
+                  '默认免 ComfyUI 独立流式运行 (nvvfx.VideoSuperRes · scale 2× · ULTRA / HIGHBITRATE_ULTRA + 硬件 NVENC + 原声无损直通，30~165+ FPS 升格 2K/4K/5K 零幻觉)',
+                  'Standalone Streaming nvvfx.VideoSuperRes (scale 2× ULTRA / HIGHBITRATE_ULTRA) + Hardware NVENC + Lossless Audio Passthrough',
                 )}
               </span>
             </div>

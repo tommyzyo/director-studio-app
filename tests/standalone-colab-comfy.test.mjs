@@ -543,16 +543,16 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
     assert.equal(sup.structuredContent?.supervision?.length, 1);
   });
 
-  it('exposes the single unified cold-start capsule and synthesizes all 4 production workflow pillars', async () => {
+  it('exposes the single unified cold-start capsule and synthesizes all 5 production workflow pillars (including RTX VSR)', async () => {
     const wf = await client.callTool({
       name: 'app_studio_workflows',
       arguments: { action: 'list' },
     });
     assert.equal(wf.structuredContent?.coldStart?.capsules?.length, 1, 'must store exactly ONE unified cold-start capsule');
     assert.equal(wf.structuredContent?.coldStart?.capsules?.[0]?.capsuleId, 'cap_director_studio_unified');
-    assert.equal(wf.structuredContent?.models?.length, 6);
-    assert.equal(wf.structuredContent?.templates?.length, 6);
-    assert.equal(wf.structuredContent?.deployments?.length, 4);
+    assert.equal(wf.structuredContent?.models?.length, 7);
+    assert.equal(wf.structuredContent?.templates?.length, 7);
+    assert.equal(wf.structuredContent?.deployments?.length, 5);
 
     // Pillar 1B: OBVPM 2× Detail-v1 Direct 2K Upscale
     const upDry = await client.callTool({
@@ -615,5 +615,30 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
     assert.equal(aceDry.structuredContent?.request?.status, 'succeeded');
     assert.equal(aceDry.structuredContent?.workflowGraph?.['2']?.class_type, 'TextEncodeAceStepAudio1.5');
     assert.equal(aceDry.structuredContent?.workflowGraph?.['7']?.class_type, 'SaveAudioMP3');
+
+    // Pillar 5: Terminal Atomic Upscale — NVIDIA RTX Video Super Resolution (2x ULTRA)
+    const vsrDry = await client.callTool({
+      name: 'studio_rtx_vsr_upscale',
+      arguments: {
+        sourceVideo: 'minguo1913_sc01/upscale_2k_00001.mp4',
+        resizeType: 'scale by multiplier',
+        scale: 2.0,
+        quality: 'ULTRA',
+        compute: 'dry_run',
+        wait: true,
+      },
+    });
+    assert.equal(vsrDry.structuredContent?.request?.status, 'succeeded');
+    assert.equal(vsrDry.structuredContent?.engine, 'standalone');
+    assert.equal(vsrDry.structuredContent?.workflowGraph?.['1']?.class_type, 'LoadVideo');
+    assert.equal(vsrDry.structuredContent?.workflowGraph?.['2']?.class_type, 'GetVideoComponents');
+    assert.equal(vsrDry.structuredContent?.workflowGraph?.['3']?.class_type, 'RTXVideoSuperResolution');
+    assert.deepEqual(vsrDry.structuredContent?.workflowGraph?.['3']?.inputs?.resize_type, {
+      resize_type: 'scale by multiplier',
+      scale: 2,
+    });
+    assert.equal(vsrDry.structuredContent?.workflowGraph?.['3']?.inputs?.quality, 'ULTRA');
+    assert.equal(vsrDry.structuredContent?.workflowGraph?.['4']?.class_type, 'CreateVideo');
+    assert.equal(vsrDry.structuredContent?.workflowGraph?.['5']?.class_type, 'SaveVideo');
   });
 });

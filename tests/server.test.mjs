@@ -283,9 +283,9 @@ describe('Director Studio MCP App Server (stdio + demo mode)', () => {
       },
     });
     assert.ok(modelRun.structuredContent?.lastResult?.request?.id);
-    assert.equal(modelRun.structuredContent?.models?.length, 6);
-    assert.equal(modelRun.structuredContent?.templates?.length, 6);
-    assert.equal(modelRun.structuredContent?.capsules?.length, 6);
+    assert.equal(modelRun.structuredContent?.models?.length, 7);
+    assert.equal(modelRun.structuredContent?.templates?.length, 7);
+    assert.equal(modelRun.structuredContent?.capsules?.length, 7);
     assert.equal(modelRun.structuredContent?.coldStart?.capsules?.length, 1);
     assert.equal(
       modelRun.structuredContent?.coldStart?.activeTemplateId,

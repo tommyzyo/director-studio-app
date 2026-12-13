@@ -830,14 +830,29 @@ export class StudioWorkspace {
           });
         }
 
-        // Auto-upload any local absolute media files referenced by LoadImage / LoadAudio / VHS_LoadVideo / VoxCPM2UltimateClone
+        // Resolve req-... / asset-... references & auto-upload local media files
         const runtimeWorkflow = JSON.parse(JSON.stringify(synth.workflow)) as Record<string, Record<string, unknown>>;
         for (const node of Object.values(runtimeWorkflow)) {
           const ct = String(node.class_type || '');
           const nInputs = (node.inputs as Record<string, unknown> | undefined) || {};
-          for (const key of ['image', 'audio', 'video', 'ref_audio']) {
+          if (ct === 'LoadVideo' && typeof nInputs.file === 'string' && nInputs.file.trim()) {
+            nInputs.file = await this.resolveVideoSourceReference(nInputs.file.trim());
+          }
+          if (ct === 'RTXVideoSuperResolution') {
+            const rtxOpts = (node._meta as Record<string, unknown> | undefined)?.rtx_vsr_options as
+              | Record<string, unknown>
+              | undefined;
+            if (rtxOpts && typeof rtxOpts.source_video === 'string' && rtxOpts.source_video.trim()) {
+              rtxOpts.source_video = await this.resolveVideoSourceReference(rtxOpts.source_video.trim());
+            }
+          }
+          for (const key of ['image', 'audio', 'video', 'ref_audio', 'file']) {
             if (
-              (ct === 'LoadImage' || ct === 'LoadAudio' || ct === 'VHS_LoadVideo' || ct === 'VoxCPM2UltimateClone') &&
+              (ct === 'LoadImage' ||
+                ct === 'LoadAudio' ||
+                ct === 'VHS_LoadVideo' ||
+                ct === 'LoadVideo' ||
+                ct === 'VoxCPM2UltimateClone') &&
               typeof nInputs[key] === 'string' &&
               path.isAbsolute(nInputs[key] as string) &&
               fsSync.existsSync(nInputs[key] as string)
@@ -850,6 +865,14 @@ export class StudioWorkspace {
                 input.colabAccountId,
               );
               nInputs[key] = uploaded;
+              if (ct === 'LoadVideo') {
+                for (const other of Object.values(runtimeWorkflow)) {
+                  const rtxOpts = (other._meta as Record<string, unknown> | undefined)?.rtx_vsr_options as
+                    | Record<string, unknown>
+                    | undefined;
+                  if (rtxOpts) rtxOpts.source_video = uploaded;
+                }
+              }
             }
           }
         }
@@ -1969,12 +1992,104 @@ export class StudioWorkspace {
     });
   }
 
+  async resolveVideoSourceReference(rawRef: string): Promise<string> {
+    const trimmed = rawRef.trim();
+    if (!trimmed) return trimmed;
+    if (trimmed.startsWith('req-')) {
+      const req = await this.getRequest(trimmed);
+      if (req?.drivePath) return `/content/drive/${req.drivePath.replace(/^\/+/, '')}`;
+      if (req?.outputPath) return req.outputPath;
+    }
+    if (trimmed.startsWith('asset-')) {
+      const assets = await readJsonFile<WorkspaceAssetRecord[]>(this.assetsPath, []);
+      const hit = assets.find((a) => a.id === trimmed);
+      if (hit?.drivePath) return `/content/drive/${hit.drivePath.replace(/^\/+/, '')}`;
+      if (hit?.path) return hit.path;
+    }
+    return trimmed;
+  }
+
+  /**
+   * Stage 3 Terminal Atomic Upscale Service: NVIDIA RTX Video Super Resolution (`nvidia-rtx/vsr-upscale`).
+   * Runs standalone streaming `nvvfx.VideoSuperRes` + NVENC by default (zero ComfyUI memory bottleneck),
+   * or via ComfyUI 5-node `LoadVideo -> GetVideoComponents -> RTXVideoSuperResolution -> CreateVideo -> SaveVideo`.
+   */
+  async upscaleVideoRtxVsr(input: {
+    sourceVideo?: string;
+    sourceRequestId?: string;
+    assetId?: string;
+    projectId?: string;
+    resizeType?: 'scale by multiplier' | 'target dimensions';
+    scale?: number;
+    width?: number;
+    height?: number;
+    quality?: string;
+    strength?: number;
+    imageEncoding?: string;
+    engine?: 'standalone' | 'comfyui';
+    codec?: 'hevc_10bit' | 'h264';
+    crf?: number;
+    policy?: string;
+    backendId?: string;
+    colabAccountId?: string;
+    keepWarm?: boolean;
+    wait?: boolean;
+  }): Promise<Record<string, unknown>> {
+    let source = (input.sourceVideo || input.sourceRequestId || input.assetId || '').trim();
+    if (!source && input.projectId) {
+      const tl = await this.getTimelineData(input.projectId);
+      const lastShot = tl.shots[tl.shots.length - 1];
+      if (lastShot?.drivePath) {
+        source = `/content/drive/${lastShot.drivePath.replace(/^\/+/, '')}`;
+      } else if (lastShot?.comfyRelPath) {
+        source = lastShot.comfyRelPath;
+      } else if (lastShot?.clipPath) {
+        source = lastShot.clipPath;
+      }
+    }
+    source = await this.resolveVideoSourceReference(source);
+
+    const { request, workflowGraph } = await this.submitJob({
+      product: 'rtx_vsr_upscale',
+      modelId: 'nvidia-rtx/vsr-upscale',
+      params: {
+        source_video: source,
+        resize_type: input.resizeType || 'scale by multiplier',
+        scale: input.scale ?? 2.0,
+        ...(input.width ? { width: input.width } : {}),
+        ...(input.height ? { height: input.height } : {}),
+        quality: input.quality || 'ULTRA',
+        strength: input.strength ?? 1.0,
+        image_encoding: input.imageEncoding || '8-bit RGB',
+        engine: input.engine || 'standalone',
+        codec: input.codec || 'hevc_10bit',
+        crf: input.crf ?? 14,
+      },
+      policy: input.policy || 'colab_live',
+      backendId: input.backendId,
+      colabAccountId: input.colabAccountId,
+      keepWarm: input.keepWarm !== false,
+      wait: input.wait,
+      outputPrefix: input.projectId ? `${input.projectId}_rtxvsr` : 'rtx_vsr_master',
+    });
+
+    return {
+      ok: request.status !== 'failed',
+      engine: input.engine || 'standalone',
+      request,
+      ...(request.backendId === 'dry-run' ? { workflowGraph } : {}),
+    };
+  }
+
   async upscaleFilm(input: {
     projectId?: string;
     shotId?: string;
     preset?: string;
     denoise?: number;
     steps?: number;
+    rtxVsrPostprocess?: boolean;
+    rtxVsrScale?: number;
+    rtxVsrQuality?: string;
     relayVsrPostprocess?: boolean;
     true2kMode?: string;
     deliveryPreset?: string;
@@ -1995,6 +2110,8 @@ export class StudioWorkspace {
       .filter(Boolean)
       .join('\n');
 
+    const wantRtxVsr = Boolean(input.rtxVsrPostprocess || input.relayVsrPostprocess);
+
     const { request } = await this.submitJob({
       product: 'obvpm_upscale',
       modelId: 'minimax-h3-obvpm/upscale',
@@ -2006,7 +2123,7 @@ export class StudioWorkspace {
         targetMp: 2.1,
         denoise: input.denoise ?? 0.2,
         ...(input.steps ? { steps: input.steps } : {}),
-        relayVsrPostprocess: Boolean(input.relayVsrPostprocess),
+        rtxVsrPostprocess: wantRtxVsr,
         true2kMode: input.true2kMode || 'true2k_direct',
         deliveryPreset: input.deliveryPreset || 'yt_2k_flagship_hevc',
       },
@@ -2017,10 +2134,29 @@ export class StudioWorkspace {
       outputPrefix: `${proj.id}/upscale_2k`,
     });
 
+    let rtxVsrRequest: WorkspaceRequestRecord | undefined;
+    if (wantRtxVsr && input.wait && request.status === 'succeeded') {
+      const vsrOut = await this.upscaleVideoRtxVsr({
+        sourceRequestId: request.id,
+        projectId: proj.id,
+        scale: input.rtxVsrScale ?? 2.0,
+        quality: input.rtxVsrQuality || 'HIGHBITRATE_ULTRA',
+        engine: 'standalone',
+        codec: 'hevc_10bit',
+        crf: 14,
+        policy: input.policy || 'colab_live',
+        backendId: input.backendId,
+        keepWarm: input.keepWarm !== false,
+        wait: true,
+      });
+      rtxVsrRequest = vsrOut.request as WorkspaceRequestRecord | undefined;
+    }
+
     return {
       ok: true,
       preset,
       request,
+      ...(rtxVsrRequest ? { rtxVsrRequest } : {}),
       ...(await this.getTimelineData(proj.id)),
     };
   }
