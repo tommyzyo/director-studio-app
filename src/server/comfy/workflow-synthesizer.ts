@@ -757,7 +757,19 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
             },
           };
           condInputs[`images.image_${slotNum}`] = [alignId, 0];
-          peTextGenImages[`images.image${slotNum}`] = [alignId, 0];
+          if (enablePe) {
+            const peScaleId = `ref_pe_scale_${slotNum}`;
+            graph[peScaleId] = {
+              class_type: 'ResizeImageMaskNode',
+              inputs: {
+                input: [loadId, 0],
+                resize_type: 'scale total pixels',
+                'resize_type.megapixels': 0.5,
+                scale_method: 'area',
+              },
+            };
+            peTextGenImages[`images.image${slotNum}`] = [peScaleId, 0];
+          }
         } else {
           condInputs[`images.image_${slotNum}`] = [loadId, 0];
           peTextGenImages[`images.image${slotNum}`] = [loadId, 0];
@@ -816,7 +828,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
             ...peTextGenImages,
             system_prompt: ['pe_sys', 0],
             prompt: ['pe_prompt', 0],
-            max_length: isEdit ? 8196 : 8192,
+            max_length: Number(params.pe_max_length ?? (isEdit ? 3584 : 4096)),
             sampling_mode: 'on',
             'sampling_mode.temperature': 1.0,
             'sampling_mode.top_k': 20,

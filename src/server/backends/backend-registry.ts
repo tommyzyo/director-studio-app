@@ -31,6 +31,8 @@ import {
   type ProbedGpuTelemetry,
 } from './comfyui-client.js';
 
+const colabLastFamilyByEndpoint = new Map<string, string>();
+
 export type GlobalRoutingPolicy =
   | 'colab_primary'
   | 'colab_only'
@@ -901,6 +903,32 @@ export class BackendRegistry {
       }
     }
 
+    // Free cached heavyweight models in ComfyUI VRAM/RAM whenever switching between workflow pillars
+    const graphNodeTypes = Object.values(effectiveGraph).map((n) => String(n?.class_type || ''));
+    const unetName = String(
+      ((effectiveGraph['1'] as Record<string, unknown> | undefined)?.inputs as Record<string, unknown> | undefined)
+        ?.unet_name ||
+        ((effectiveGraph['1'] as Record<string, unknown> | undefined)?.inputs as Record<string, unknown> | undefined)
+          ?.ckpt_name ||
+        '',
+    );
+    const currentFamily = graphNodeTypes.includes('BExplainsSaveRefPack')
+      ? 'refpack_encode'
+      : graphNodeTypes.includes('H3JointRender')
+        ? 'h3_upscale'
+        : graphNodeTypes.includes('H3Timeline') || graphNodeTypes.includes('EmptyMiniMaxH3LatentAV')
+          ? 'h3_video'
+          : graphNodeTypes.includes('MiniMaxH3ImageConditioning')
+            ? 'h3_image'
+            : unetName || 'generic';
+    const prevFamily = colabLastFamilyByEndpoint.get(runtime.endpoint);
+    if (prevFamily && prevFamily !== currentFamily && prevFamily !== 'refpack_encode') {
+      await colabEngine
+        .callComfyHttpOnRuntime(runtime.endpoint, 'POST', '/free', { unload_models: true, free_memory: true }, 20_000)
+        .catch(() => {});
+    }
+    colabLastFamilyByEndpoint.set(runtime.endpoint, currentFamily);
+
     const clientId = `ds-colab-${crypto.randomUUID()}`;
     const submitRes = await colabEngine.callComfyHttpOnRuntime(
       runtime.endpoint,
@@ -921,6 +949,8 @@ export class BackendRegistry {
     options?.onProgress?.(25, `Colab ${runtime.accelerator} 正在推理 (${promptId})...`);
     const timeoutMs = options?.timeoutMs ?? 60 * 60_000;
     const deadline = Date.now() + timeoutMs;
+    let consecutiveUnreachable = 0;
+    let emptyHistoryPolls = 0;
 
     while (Date.now() < deadline) {
       let histRes: { status: number; body: unknown } | null = null;
@@ -930,13 +960,63 @@ export class BackendRegistry {
           'GET',
           `/history/${encodeURIComponent(promptId)}`,
           undefined,
-          12_000,
+          15_000,
         );
       } catch {
-        // ComfyUI main thread may be momentarily busy streaming multi-GB safetensors from DriveFS; keep polling
+        // transient proxy hiccup
+      }
+      if (!histRes || histRes.status === 502 || histRes.status === 503) {
+        consecutiveUnreachable += 1;
+        if (consecutiveUnreachable >= 4) {
+          colabLastFamilyByEndpoint.delete(runtime.endpoint);
+          await colabEngine.bootComfyUiOnRuntime(runtime.endpoint).catch(() => {});
+          return {
+            promptId,
+            backendId: 'colab-cloud',
+            backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+            status: 'failed',
+            artifacts: [],
+            error: `Colab ComfyUI (:8188) 进程异常中断并已自动重启恢复 (promptId=${promptId})，请重试该任务`,
+          };
+        }
+      } else {
+        consecutiveUnreachable = 0;
       }
       if (histRes && histRes.status === 200 && histRes.body && typeof histRes.body === 'object') {
         const entry = (histRes.body as Record<string, Record<string, unknown>>)[promptId];
+        if (!entry) {
+          emptyHistoryPolls += 1;
+          if (emptyHistoryPolls % 8 === 0) {
+            const qRes = await colabEngine
+              .callComfyHttpOnRuntime(runtime.endpoint, 'GET', '/queue', undefined, 12_000)
+              .catch(() => null);
+            if (qRes && qRes.status === 200 && qRes.body && typeof qRes.body === 'object') {
+              const qObj = qRes.body as Record<string, unknown>;
+              const qRun = Array.isArray(qObj.queue_running) ? qObj.queue_running : [];
+              const qPend = Array.isArray(qObj.queue_pending) ? qObj.queue_pending : [];
+              const inQueue = [...qRun, ...qPend].some((item) => Array.isArray(item) && item[1] === promptId);
+              if (!inQueue) {
+                const reHist = await colabEngine
+                  .callComfyHttpOnRuntime(runtime.endpoint, 'GET', `/history/${encodeURIComponent(promptId)}`, undefined, 12_000)
+                  .catch(() => null);
+                const reEntry =
+                  reHist && reHist.status === 200 && reHist.body && typeof reHist.body === 'object'
+                    ? (reHist.body as Record<string, Record<string, unknown>>)[promptId]
+                    : undefined;
+                if (!reEntry) {
+                  return {
+                    promptId,
+                    backendId: 'colab-cloud',
+                    backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+                    status: 'failed',
+                    artifacts: [],
+                    error: `Colab ComfyUI 队列中已找不到任务 (${promptId})，可能发生引擎重启`,
+                  };
+                }
+              }
+            }
+          }
+        }
         if (entry) {
           const statusObj = (entry.status as Record<string, unknown> | undefined) || {};
           if (statusObj.status_str === 'error') {
