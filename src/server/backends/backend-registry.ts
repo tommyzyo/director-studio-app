@@ -811,6 +811,8 @@ export class BackendRegistry {
       }
     }
 
+    await colabEngine.refreshDriveFsShimToken(runtime.endpoint, false).catch(() => {});
+
     // Adapt MiniMax-H3-Image T2I graph to Krea 2 Turbo automatically if Colab Drive capsule carries Krea 2 weights
     let effectiveGraph = workflowGraph;
     const node1 = workflowGraph['1'] as Record<string, unknown> | undefined;
@@ -1121,6 +1123,7 @@ export class BackendRegistry {
 
     // Zero-download Colab-internal staging when source file already resides on Colab / mounted Google Drive
     if (localFilePath.startsWith('/content/') || localFilePath.startsWith('MyDrive/')) {
+      await colabEngine.refreshDriveFsShimToken(runtime.endpoint, false).catch(() => {});
       const colabSrc = localFilePath.startsWith('MyDrive/')
         ? `/content/drive/${localFilePath}`
         : localFilePath;
@@ -1135,7 +1138,12 @@ export class BackendRegistry {
         '    shutil.copy2(str(src), str(dst))',
         'print("STAGED_OK")',
       ].join('\n');
-      const stRes = await colabEngine.executePythonOnColab(runtime.endpoint, pyStage, 60);
+      let stRes = await colabEngine.executePythonOnColab(runtime.endpoint, pyStage, 60);
+      if (!stRes.stdout.includes('STAGED_OK')) {
+        await colabEngine.refreshDriveFsShimToken(runtime.endpoint, true).catch(() => {});
+        await colabEngine.mountDriveOnRuntime(runtime.endpoint).catch(() => {});
+        stRes = await colabEngine.executePythonOnColab(runtime.endpoint, pyStage, 60);
+      }
       if (!stRes.stdout.includes('STAGED_OK')) {
         throw new Error(`Colab 云盘素材拷贝至 input 目录失败: ${(stRes.error || stRes.stdout).slice(-200)}`);
       }

@@ -254,6 +254,8 @@ export class ColabEngine {
     ).replace(/\/+$/, '');
   }
 
+  private readonly driveShimRefreshedAt = new Map<string, number>();
+
   private get colabDir(): string {
     return path.join(resolvePluginDataDir(), 'colab');
   }
@@ -1192,7 +1194,12 @@ export class ColabEngine {
         const sessions = await this.listSessions();
         const active = sessions.filter((s) => s.keepAliveEnabled && s.status === 'running');
         if (active.length === 0) return;
-        await Promise.allSettled(active.map((s) => this.sendKeepAlivePing(s)));
+        await Promise.allSettled(
+          active.map(async (s) => {
+            await this.sendKeepAlivePing(s);
+            await this.refreshDriveFsShimToken(s.endpoint, false).catch(() => {});
+          }),
+        );
       })();
     }, 60_000);
     if (typeof this.keepAliveTimer.unref === 'function') {
@@ -2258,7 +2265,7 @@ export class ColabEngine {
         '        except OSError: s.close()',
         '    open("/tmp/ds_dfs_tok.json", "w").write(json.dumps(cfg))',
         '    os.chmod("/tmp/ds_dfs_tok.json", 0o600)',
-        '    shim_code = """import http.server, json, os\nCFG = json.load(open("/tmp/ds_dfs_tok.json"))\nclass H(http.server.BaseHTTPRequestHandler):\n    def _s(self, b, c="text/plain"):\n        raw = b.encode()\n        self.send_response(200); self.send_header("Metadata-Flavor", "Google"); self.send_header("Content-Type", c); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)\n    def do_GET(self):\n        p = self.path.split("?")[0]\n        if p.endswith("/token"): self._s(json.dumps({"access_token": CFG["access_token"], "expires_in": CFG["expires_in"], "token_type": "Bearer", "scope": CFG["scope"]}), "application/json")\n        elif p.endswith("/user-id"): self._s(str(CFG["user_id"]))\n        elif p.endswith("/email"): self._s(CFG.get("email", ""))\n        elif p.endswith("/scopes"): self._s(CFG["scope"])\n        else: self.send_response(404); self.end_headers()\n    def log_message(self, *a): pass\nhttp.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["SHIM_PORT"])), H).serve_forever()\n"""',
+        '    shim_code = """import http.server, json, os\nclass H(http.server.BaseHTTPRequestHandler):\n    def _s(self, b, c="text/plain"):\n        raw = b.encode()\n        self.send_response(200); self.send_header("Metadata-Flavor", "Google"); self.send_header("Content-Type", c); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)\n    def do_GET(self):\n        cfg = json.load(open("/tmp/ds_dfs_tok.json"))\n        p = self.path.split("?")[0]\n        if p.endswith("/token"): self._s(json.dumps({"access_token": cfg["access_token"], "expires_in": min(1500, int(cfg.get("expires_in", 1500))), "token_type": "Bearer", "scope": cfg["scope"]}), "application/json")\n        elif p.endswith("/user-id"): self._s(str(cfg["user_id"]))\n        elif p.endswith("/email"): self._s(cfg.get("email", ""))\n        elif p.endswith("/scopes"): self._s(cfg["scope"])\n        else: self.send_response(404); self.end_headers()\n    def log_message(self, *a): pass\nhttp.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["SHIM_PORT"])), H).serve_forever()\n"""',
         '    open("/tmp/ds_dfs_shim.py", "w").write(shim_code)',
         '    subprocess.Popen([sys.executable, "/tmp/ds_dfs_shim.py"], env=dict(os.environ, SHIM_PORT=str(port)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)',
         '    time.sleep(0.8)',
@@ -2276,10 +2283,49 @@ export class ColabEngine {
       ].join('\n');
 
       const res = await this.executePythonOnColab(session.endpoint, pyShimMount, 60);
-      return res.stdout.includes('SHIM_MOUNTED=True');
+      const ok = res.stdout.includes('SHIM_MOUNTED=True');
+      if (ok) {
+        this.driveShimRefreshedAt.set(session.endpoint, Date.now());
+      }
+      return ok;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Proactively rotate the short-lived DriveFS shim OAuth access_token on the Colab VM every 20 minutes
+   * so multi-hour rendering pipelines never hit the 60-minute Google OAuth token expiry wall.
+   */
+  async refreshDriveFsShimToken(endpoint: string, force = false): Promise<void> {
+    const lastAt = this.driveShimRefreshedAt.get(endpoint) ?? 0;
+    if (!force && Date.now() - lastAt < 20 * 60_000) return;
+    const sessions = await this.listSessions();
+    const session = sessions.find((s) => s.endpoint === endpoint && s.status === 'running');
+    if (!session) return;
+    const auth = await this.getDriveAuthForAccount(session.accountId);
+    if (!auth || !auth.fullDriveScope) return;
+    this.driveShimRefreshedAt.set(endpoint, Date.now());
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        access_token: auth.accessToken,
+        expires_in: 1500,
+        user_id: auth.userId,
+        email: auth.email,
+        scope: auth.scopes,
+      }),
+      'utf-8',
+    ).toString('base64');
+    const pyUpdate = [
+      'import base64, os',
+      'if os.path.isfile("/tmp/ds_dfs_tok.json"):',
+      `    raw = base64.b64decode(${JSON.stringify(payloadB64)})`,
+      '    with open("/tmp/ds_dfs_tok.json.tmp", "wb") as f: f.write(raw)',
+      '    os.chmod("/tmp/ds_dfs_tok.json.tmp", 0o600)',
+      '    os.replace("/tmp/ds_dfs_tok.json.tmp", "/tmp/ds_dfs_tok.json")',
+      'print("DFS_TOK_ROTATED")',
+    ].join('\n');
+    await this.executePythonOnColab(endpoint, pyUpdate, 20).catch(() => {});
   }
 
   // ==========================================================================
