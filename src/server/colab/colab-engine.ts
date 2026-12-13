@@ -2812,19 +2812,30 @@ export class ColabEngine {
    * Select the best active Colab runtime (or return null if none running).
    */
   async pickActiveRuntime(preferredAccountId?: string): Promise<ColabRuntimeSession | null> {
-    const sessions = (await this.listSessions()).filter((s) => s.status === 'running');
-    if (sessions.length === 0) return null;
-    if (preferredAccountId) {
-      const exactEndpoint = sessions.find((s) => s.endpoint === preferredAccountId);
+    let sessions = (await this.listSessions()).filter((s) => s.status === 'running');
+    const findMatch = (list: ColabRuntimeSession[]) => {
+      if (!preferredAccountId) return null;
+      const exactEndpoint = list.find((s) => s.endpoint === preferredAccountId);
       if (exactEndpoint) return exactEndpoint;
-      const match = sessions.find(
-        (s) =>
-          s.accountId === preferredAccountId ||
-          s.accountLabel === preferredAccountId ||
-          s.accountEmail === preferredAccountId,
+      return (
+        list.find(
+          (s) =>
+            s.accountId === preferredAccountId ||
+            s.accountLabel === preferredAccountId ||
+            s.accountEmail === preferredAccountId,
+        ) ?? null
       );
-      if (match) return match;
+    };
+
+    if (preferredAccountId) {
+      const hit = findMatch(sessions);
+      if (hit) return hit;
+      await this.refreshAccountsCcu().catch(() => {});
+      sessions = (await this.listSessions()).filter((s) => s.status === 'running');
+      return findMatch(sessions);
     }
+
+    if (sessions.length === 0) return null;
     const comfyReady = sessions.find((s) => s.comfyStatus === 'ready');
     if (comfyReady) return comfyReady;
     return sessions.sort((a, b) => b.vramTotalGb - a.vramTotalGb)[0] ?? null;
