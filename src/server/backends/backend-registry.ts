@@ -698,28 +698,12 @@ export class BackendRegistry {
       }
     }
 
-    // Direct Colab Python execution fallback for VoxCPM2 when an already-running ComfyUI session lacks VoxCPM2UltimateClone
+    // Standalone Colab Python execution for VoxCPM2 (avoids ComfyUI process restart & auto-heals wetext/voxcpm deps)
     const voxNode = Object.values(workflowGraph).find(
       (n) => n && typeof n === 'object' && n.class_type === 'VoxCPM2UltimateClone',
     );
-    if (voxNode) {
-      let hasNativeVoxNode = true;
-      try {
-        const objRes = await colabEngine.callComfyHttpOnRuntime(
-          runtime.endpoint,
-          'GET',
-          '/object_info/VoxCPM2UltimateClone',
-          undefined,
-          10_000,
-        );
-        if (objRes.status === 200 && objRes.body && typeof objRes.body === 'object') {
-          hasNativeVoxNode = Boolean((objRes.body as Record<string, unknown>).VoxCPM2UltimateClone);
-        }
-      } catch {
-        hasNativeVoxNode = true;
-      }
-
-      if (!hasNativeVoxNode) {
+    if (voxNode && !isMockColab) {
+      {
         const voxIn = ((voxNode.inputs as Record<string, unknown> | undefined) || {});
         const promptId = `colab-vox-${crypto.randomUUID().slice(0, 10)}`;
         const outFmt = String(voxIn.output_format ?? 'wav').toLowerCase() === 'mp3' ? 'mp3' : 'wav';
@@ -739,10 +723,10 @@ export class BackendRegistry {
           'out_dir.mkdir(parents=True, exist_ok=True)',
           'out_path = out_dir / out_filename',
           'try:',
-          '    import voxcpm',
+          '    import voxcpm, wetext, soundfile',
           'except Exception:',
           '    uv_bin = shutil.which("uv")',
-          '    cmd = [uv_bin, "pip", "install", "--system", "-q", "voxcpm", "soundfile"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "voxcpm", "soundfile"]',
+          '    cmd = [uv_bin, "pip", "install", "--system", "-q", "voxcpm", "wetext", "soundfile"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "voxcpm", "wetext", "soundfile"]',
           '    subprocess.run(cmd, check=False, timeout=180)',
           'try:',
           '    urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8188/free", data=b\'{"unload_models":true,"free_memory":true}\', headers={"Content-Type":"application/json"}, method="POST"), timeout=4)',
