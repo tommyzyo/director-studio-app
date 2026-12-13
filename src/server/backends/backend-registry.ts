@@ -735,7 +735,7 @@ export class BackendRegistry {
           `req = json.loads(${JSON.stringify(JSON.stringify(voxIn))})`,
           `root_dir = Path(${JSON.stringify(rootDir)})`,
           `out_filename = ${JSON.stringify(outFilename)}`,
-          'out_dir = (root_dir / "outputs") if (root_dir / "outputs").is_dir() else Path("/content/ComfyUI/output")',
+          'out_dir = (root_dir / "outputs") if root_dir.is_dir() else Path("/content/ComfyUI/output")',
           'out_dir.mkdir(parents=True, exist_ok=True)',
           'out_path = out_dir / out_filename',
           'try:',
