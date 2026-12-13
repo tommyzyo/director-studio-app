@@ -317,12 +317,16 @@ function normalizeColabRace(raw: Record<string, unknown>) {
     autoMountComfy: typeof raw.autoMountComfy === 'boolean' ? raw.autoMountComfy : undefined,
     attempts: Number(raw.totalAttempts ?? raw.attempts ?? 0),
     elapsedSec,
+    maxDurationSec: typeof raw.maxDurationSec === 'number' ? raw.maxDurationSec : 300,
+    postBootStage: typeof raw.postBootStage === 'string' ? raw.postBootStage : undefined,
+    lanes: Array.isArray(raw.lanes) ? raw.lanes : undefined,
     wonRuntimeId:
       typeof raw.wonRuntimeId === 'string'
         ? raw.wonRuntimeId
         : wonEndpoints[0] ?? (typeof wonCards[0]?.endpoint === 'string' ? wonCards[0].endpoint : undefined),
     message: typeof raw.statusMessage === 'string' ? raw.statusMessage : typeof raw.message === 'string' ? raw.message : undefined,
     startedAt: String(raw.startedAt || new Date().toISOString()),
+    finishedAt: typeof raw.finishedAt === 'string' ? raw.finishedAt : undefined,
   };
 }
 
@@ -683,7 +687,7 @@ async function fetchComputeStructured(force = false) {
     const [connection, colabSnap, localProbe, reg, coldStart] = await Promise.all([
       getConnectionInfo(),
       colabEngine.getDashboardSnapshot(force),
-      backendRegistry.probeLocalBackends(),
+      backendRegistry.probeLocalBackends(force),
       backendRegistry.getState(),
       studioWorkspace.getColdStartState(),
     ]);
@@ -1481,6 +1485,16 @@ export function registerStudioTools(server: McpServer): void {
               return okResult('Stopped race.', {
                 ok: true,
                 message: '已停止抢卡任务',
+                compute,
+              });
+            }
+
+            case 'race_dismiss': {
+              await colabEngine.dismissRaces(args.raceId);
+              const compute = await fetchComputeStructured(false);
+              return okResult('Dismissed race history.', {
+                ok: true,
+                message: args.raceId ? `已清除抢卡记录 ${args.raceId}` : '已清除所有已结束的抢卡记录',
                 compute,
               });
             }

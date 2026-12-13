@@ -127,9 +127,11 @@ function StudioCockpit() {
   }, [showToast, t]);
 
   const loadTab = useCallback(
-    async (tab: TabId, force = false) => {
-      inFlightRef.current += 1;
-      setRefreshing(true);
+    async (tab: TabId, force = false, silent = false) => {
+      if (!silent) {
+        inFlightRef.current += 1;
+        setRefreshing(true);
+      }
       const seq = nextSeq(tab);
       const ovSeq = nextSeq('overview');
       try {
@@ -180,12 +182,14 @@ function StudioCockpit() {
           if (isLatest(tab, seq)) setSettings(st);
         }
       } catch (err) {
-        if (isLatest(tab, seq)) {
+        if (!silent && isLatest(tab, seq)) {
           showToast(err instanceof Error ? err.message : t('数据加载失败', 'Load failed'), 'err');
         }
       } finally {
-        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
-        if (inFlightRef.current === 0) setRefreshing(false);
+        if (!silent) {
+          inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+          if (inFlightRef.current === 0) setRefreshing(false);
+        }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -197,17 +201,50 @@ function StudioCockpit() {
   }, [loadSettingsAndOverview]);
 
   useEffect(() => {
-    void loadTab(activeTab, false);
+    void loadTab(activeTab, false, false);
   }, [activeTab, loadTab, tState.standaloneConfig.mode, tState.standaloneConfig.baseUrl]);
 
+  const hasActiveLiveWork = Boolean(
+    (activeTab === 'compute' &&
+      (compute?.colab.races.some(
+        (r) =>
+          r.status === 'racing' ||
+          r.postBootStage === 'mounting_drive' ||
+          r.postBootStage === 'booting_comfy',
+      ) ||
+        compute?.colab.runtimes.some(
+          (rt) => rt.driveStatus === 'mounting' || rt.comfyStatus === 'booting',
+        ))) ||
+      (activeTab === 'requests' &&
+        (requests?.requests.some((r) => r.status === 'running' || r.status === 'queued') ||
+          requests?.tasks.some((tk) => tk.status === 'running' || tk.status === 'queued'))),
+  );
+
   useEffect(() => {
-    const intervalSec = settings?.autoRefreshSec ?? 15;
-    if (!intervalSec || intervalSec <= 0) return;
-    const timer = window.setInterval(() => {
-      void loadTab(activeTab, false);
-    }, intervalSec * 1000);
-    return () => window.clearInterval(timer);
-  }, [activeTab, loadTab, settings?.autoRefreshSec]);
+    const idleSec = settings?.autoRefreshSec ?? 15;
+    const pollMs = hasActiveLiveWork ? 1500 : idleSec > 0 ? idleSec * 1000 : 0;
+    if (!pollMs) return;
+
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (typeof document === 'undefined' || !document.hidden) {
+          await loadTab(activeTab, false, true);
+        }
+        scheduleNext();
+      }, pollMs);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [activeTab, hasActiveLiveWork, loadTab, settings?.autoRefreshSec]);
 
   const handleToggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';

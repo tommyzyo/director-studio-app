@@ -112,6 +112,14 @@ export function sanitizeBackendView(b: RegisteredBackendConfig): Record<string, 
 }
 
 export class BackendRegistry {
+  private localProbeCache: {
+    expiresAtMs: number;
+    value: {
+      primaryLocalGpu: ProbedGpuTelemetry;
+      perBackend: Array<{ id: string; name: string; kind: string; enabled: boolean; telemetry?: ProbedGpuTelemetry }>;
+    };
+  } | null = null;
+
   private get filePath(): string {
     return path.join(resolvePluginDataDir(), 'backends.json');
   }
@@ -221,6 +229,7 @@ export class BackendRegistry {
   }
 
   private async savePersistedUnlocked(state: PersistedBackendsState): Promise<void> {
+    this.localProbeCache = null;
     // Strip transient env-* entries before persisting to disk
     const cleanBackends = state.backends.filter((b) => !b.id.startsWith('env-'));
     await writeJsonAtomic(
@@ -394,11 +403,16 @@ export class BackendRegistry {
 
   /**
    * Probe all enabled local backends (`comfyui-node`) and aggregate local GPU telemetry.
+   * Uses an 8-second TTL cache on background UI ticks (`force = false`) so 1.5s live race polling returns in < 2ms.
    */
-  async probeLocalBackends(): Promise<{
+  async probeLocalBackends(force = false): Promise<{
     primaryLocalGpu: ProbedGpuTelemetry;
     perBackend: Array<{ id: string; name: string; kind: string; enabled: boolean; telemetry?: ProbedGpuTelemetry }>;
   }> {
+    if (!force && this.localProbeCache && this.localProbeCache.expiresAtMs > Date.now()) {
+      return this.localProbeCache.value;
+    }
+
     const state = await this.getState();
     const comfyNodes = state.backends.filter(
       (b): b is ComfyNodeBackendConfig => b.kind === 'comfyui-node' && b.enabled,
@@ -426,13 +440,15 @@ export class BackendRegistry {
 
     const onlineHit = probed.find((p) => p.telemetry.online) ?? probed[0];
     if (onlineHit) {
-      return {
+      const result = {
         primaryLocalGpu: onlineHit.telemetry,
         perBackend,
       };
+      this.localProbeCache = { expiresAtMs: Date.now() + 8_000, value: result };
+      return result;
     }
 
-    return {
+    const emptyResult = {
       primaryLocalGpu: {
         online: false,
         name: perBackend.length > 0 ? perBackend[0].name : '未配置本地后端 (纯 Colab 云端模式)',
@@ -446,6 +462,8 @@ export class BackendRegistry {
       },
       perBackend,
     };
+    this.localProbeCache = { expiresAtMs: Date.now() + 8_000, value: emptyResult };
+    return emptyResult;
   }
 
   async resolveTargetBackend(options?: {

@@ -503,7 +503,15 @@ export async function runDemoTool<T = unknown>(
         if (race) {
           race.status = 'stopped';
           race.message = 'Race stopped by operator';
+          race.finishedAt = nowIso();
         }
+        return { ok: true, compute: structuredClone(demoCompute) } as T;
+      }
+      if (action === 'race_dismiss') {
+        const raceId = typeof args.raceId === 'string' ? args.raceId : '';
+        demoCompute.colab.races = raceId
+          ? demoCompute.colab.races.filter((r) => r.id !== raceId || r.status === 'racing')
+          : demoCompute.colab.races.filter((r) => r.status === 'racing');
         return { ok: true, compute: structuredClone(demoCompute) } as T;
       }
       if (action === 'keep_alive') {

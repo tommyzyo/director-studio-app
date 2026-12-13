@@ -94,6 +94,16 @@ export interface ColabRuntimeSession {
   updatedAt: string;
 }
 
+export interface ColabRaceLaneState {
+  key: string;
+  account: string;
+  gpu: string;
+  attempts: number;
+  state: 'probing' | 'allocating' | 'retrying' | 'won' | 'blocked';
+  detail: string;
+  updatedAt: string;
+}
+
 export interface ColabRaceJob {
   id: string;
   status: 'racing' | 'won' | 'stopped' | 'failed';
@@ -106,6 +116,9 @@ export interface ColabRaceJob {
   accountIds: string[];
   autoMountComfy: boolean;
   attempts: number;
+  maxDurationSec?: number;
+  postBootStage?: 'mounting_drive' | 'booting_comfy' | 'ready' | 'failed';
+  lanes?: ColabRaceLaneState[];
   message: string;
   startedAt: string;
   finishedAt?: string;
@@ -211,6 +224,8 @@ export class ColabEngine {
   private readonly inFlightTokenRefresh = new Map<string, Promise<string>>();
   private readonly activeRaceControllers = new Map<string, AbortController>();
   private readonly kernelExecQueues = new Map<string, Promise<unknown>>();
+  private readonly processStartedAtMs = Date.now();
+  private orphanedRacesReconciled = false;
   private proxyAgentCache: { url: string; agent: ProxyAgent } | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -1216,6 +1231,7 @@ export class ColabEngine {
     account: ColabAccountRecord,
     specId: ColabGpuSpecId,
     signal?: AbortSignal,
+    onPhase?: (phase: 'probing' | 'allocating', detail: string) => Promise<void> | void,
   ): Promise<
     | { ok: true; session: ColabRuntimeSession }
     | { ok: false; code: 'NO_CAPACITY' | 'RATE_LIMITED' | 'QUOTA_412' | 'AUTH_ERROR' | 'ERROR'; message: string }
@@ -1226,6 +1242,7 @@ export class ColabEngine {
     const assignPath = `/tun/m/assign?nbh=${encodeURIComponent(nbh)}&variant=GPU&accelerator=${encodeURIComponent(spec.accelerator)}${useHm ? '&shape=hm' : ''}`;
 
     try {
+      await onPhase?.('probing', `正在握手 ${spec.label} 分配令牌...`);
       const getRes = await this.callColabTun(account.id, assignPath, {
         method: 'GET',
         timeoutMs: 18_000,
@@ -1275,10 +1292,12 @@ export class ColabEngine {
       }
 
       // Google Colab VM allocation POST commonly takes 20-35s before returning 200 or 503.
+      await onPhase?.('allocating', `正在向 Google 申请分配 ${spec.label} 虚拟机...`);
       const postRes = await this.callColabTun(account.id, assignPath, {
         method: 'POST',
         headers: { 'X-Goog-Colab-Token': xsrfToken },
         timeoutMs: 48_000,
+        signal,
       });
       if (postRes.status === 412 || postRes.status === 403) {
         return { ok: false, code: 'QUOTA_412', message: `账号并发受限 (${postRes.status})` };
@@ -1330,7 +1349,58 @@ export class ColabEngine {
   // ==========================================================================
 
   async listRaces(): Promise<ColabRaceJob[]> {
-    return readJsonFile<ColabRaceJob[]>(this.racesPath, []);
+    const list = await readJsonFile<ColabRaceJob[]>(this.racesPath, []);
+    if (!this.orphanedRacesReconciled) {
+      this.orphanedRacesReconciled = true;
+      const stale = list.some(
+        (r) =>
+          r.status === 'racing' &&
+          !this.activeRaceControllers.has(r.id) &&
+          Date.parse(r.startedAt) < this.processStartedAtMs - 1000,
+      );
+      if (stale) {
+        return withDomainLock('colab:races', async () => {
+          const current = await readJsonFile<ColabRaceJob[]>(this.racesPath, []);
+          const nowIso = new Date().toISOString();
+          const cleaned = current.map((r) =>
+            r.status === 'racing' &&
+            !this.activeRaceControllers.has(r.id) &&
+            Date.parse(r.startedAt) < this.processStartedAtMs - 1000
+              ? {
+                  ...r,
+                  status: r.wonCount > 0 ? ('won' as const) : ('stopped' as const),
+                  message: r.wonCount > 0 ? r.message : '服务已热重载，旧竞速任务已结束',
+                  finishedAt: r.finishedAt || nowIso,
+                }
+              : r,
+          );
+          await writeJsonAtomic(this.racesPath, cleaned, { mode: 0o600 });
+          return cleaned;
+        });
+      }
+    }
+    return list;
+  }
+
+  async dismissRaces(raceId?: string): Promise<ColabRaceJob[]> {
+    return withDomainLock('colab:races', async () => {
+      const current = await readJsonFile<ColabRaceJob[]>(this.racesPath, []);
+      const filtered = raceId
+        ? current.filter((r) => r.id !== raceId || r.status === 'racing')
+        : current.filter((r) => r.status === 'racing');
+      await writeJsonAtomic(this.racesPath, filtered, { mode: 0o600 });
+      return filtered;
+    });
+  }
+
+  private async patchRaceUnlocked(raceId: string, patch: Partial<ColabRaceJob>): Promise<void> {
+    await withDomainLock('colab:races', async () => {
+      const races = await readJsonFile<ColabRaceJob[]>(this.racesPath, []);
+      const idx = races.findIndex((r) => r.id === raceId);
+      if (idx < 0) return;
+      races[idx] = { ...races[idx], ...patch };
+      await writeJsonAtomic(this.racesPath, races, { mode: 0o600 });
+    });
   }
 
   private async upsertRace(race: ColabRaceJob): Promise<ColabRaceJob> {
@@ -1379,9 +1449,21 @@ export class ColabEngine {
     const specIds = Array.from(new Set(rawSpecs.map(parseGpuSpecId)));
     const targetCount = Math.min(4, Math.max(1, Number(input.count ?? 1)));
     const autoMountComfy = input.autoMountComfy !== false;
-    const maxDurationMs = Math.min(900, Math.max(10, Number(input.maxDurationSec ?? 300))) * 1000;
+    const maxDurationSec = Math.min(900, Math.max(10, Number(input.maxDurationSec ?? 300)));
+    const maxDurationMs = maxDurationSec * 1000;
 
     const raceId = `race-${crypto.randomBytes(3).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const initialLanes: ColabRaceLaneState[] = eligibleAccounts.map((a) => ({
+      key: `${a.id}:${specIds[0]}`,
+      account: a.label,
+      gpu: GPU_SPECS[specIds[0]].label,
+      attempts: 0,
+      state: 'probing',
+      detail: `准备发起 ${GPU_SPECS[specIds[0]].label} 首轮并发请求...`,
+      updatedAt: nowIso,
+    }));
+
     const race: ColabRaceJob = {
       id: raceId,
       status: 'racing',
@@ -1394,8 +1476,10 @@ export class ColabEngine {
       accountIds: eligibleAccounts.map((a) => a.id),
       autoMountComfy,
       attempts: 0,
-      message: `正在并发竞速 ${specIds.map((id) => GPU_SPECS[id].label).join(' / ')}...`,
-      startedAt: new Date().toISOString(),
+      maxDurationSec,
+      lanes: initialLanes,
+      message: `${eligibleAccounts.length} 账号正在并发竞速 ${specIds.map((id) => GPU_SPECS[id].label).join(' / ')}...`,
+      startedAt: nowIso,
     };
     await this.upsertRace(race);
 
@@ -1445,13 +1529,25 @@ export class ColabEngine {
         );
       });
 
+    const laneMap = new Map<string, ColabRaceLaneState>(
+      (initial.lanes ?? []).map((l) => [l.account, { ...l }]),
+    );
+    const syncStateNow = async () => {
+      state.lanes = Array.from(laneMap.values());
+      await this.upsertRace({
+        ...state,
+        wonEndpoints: [...state.wonEndpoints],
+        lanes: state.lanes.map((l) => ({ ...l })),
+      });
+    };
+
     while (!signal.aborted && Date.now() < deadline && state.wonCount < state.targetCount) {
       const availableAccounts = accounts.filter((a) => !blockedAccounts.has(a.id));
       if (availableAccounts.length === 0) {
         state.status = state.wonCount > 0 ? 'won' : 'failed';
         state.message = state.wonCount > 0 ? `已抢到 ${state.wonCount} 张 GPU` : '所有参战账号均触发配额或鉴权限制';
         state.finishedAt = new Date().toISOString();
-        await this.upsertRace(state);
+        await syncStateNow();
         return;
       }
 
@@ -1459,8 +1555,39 @@ export class ColabEngine {
         availableAccounts.map(async (acct) => {
           for (const specId of state.specIds) {
             if (signal.aborted || state.wonCount >= state.targetCount) return;
+            const gpuLabel = GPU_SPECS[specId].label;
             state.attempts += 1;
-            const outcome = await this.assignOnce(acct, specId, signal);
+            const prevLane = laneMap.get(acct.label);
+            const laneAttempts = (prevLane?.attempts ?? 0) + 1;
+            laneMap.set(acct.label, {
+              key: `${acct.id}:${specId}`,
+              account: acct.label,
+              gpu: gpuLabel,
+              attempts: laneAttempts,
+              state: 'probing',
+              detail: `第 ${laneAttempts} 次冲击：正在握手 ${gpuLabel} 令牌...`,
+              updatedAt: new Date().toISOString(),
+            });
+            state.message = `${acct.label} 第 ${laneAttempts} 次冲击 ${gpuLabel} (总尝试 ${state.attempts})...`;
+            await syncStateNow();
+
+            const outcome = await this.assignOnce(acct, specId, signal, async (phase, detail) => {
+              if (signal.aborted || state.wonCount >= state.targetCount) return;
+              laneMap.set(acct.label, {
+                key: `${acct.id}:${specId}`,
+                account: acct.label,
+                gpu: gpuLabel,
+                attempts: laneAttempts,
+                state: phase,
+                detail: `第 ${laneAttempts} 次：${detail}`,
+                updatedAt: new Date().toISOString(),
+              });
+              if (phase === 'allocating') {
+                state.message = `${acct.label} 正在等待 Google 分配 ${gpuLabel} 虚拟机 (总尝试 ${state.attempts})...`;
+              }
+              await syncStateNow();
+            });
+
             if (outcome.ok) {
               if (state.wonCount >= state.targetCount || signal.aborted) {
                 // Surplus card won concurrently: deterministically release it so zero CCU leaks!
@@ -1471,23 +1598,79 @@ export class ColabEngine {
                 state.wonEndpoints.push(outcome.session.endpoint);
                 state.wonCount = state.wonEndpoints.length;
               }
+              laneMap.set(acct.label, {
+                key: `${acct.id}:${specId}`,
+                account: acct.label,
+                gpu: outcome.session.accelerator,
+                attempts: laneAttempts,
+                state: 'won',
+                detail: `已命中 ${outcome.session.accelerator} (${outcome.session.endpoint})`,
+                updatedAt: new Date().toISOString(),
+              });
               state.message = `已命中 ${outcome.session.accelerator} (${acct.label}) [${state.wonCount}/${state.targetCount}]`;
-              await this.upsertRace({ ...state });
+              if (state.autoMountComfy) {
+                state.postBootStage = 'mounting_drive';
+                state.message = `已命中 ${outcome.session.accelerator} (${acct.label}) → [1/2] 正在零浏览器静默挂载 Google Drive...`;
+              }
+              await syncStateNow();
 
               if (state.autoMountComfy) {
-                void this.bootComfyUiOnRuntime(outcome.session.endpoint, { autoMountDrive: true }).catch(() => {});
+                const ep = outcome.session.endpoint;
+                const accel = outcome.session.accelerator;
+                void (async () => {
+                  try {
+                    const drv = await this.mountDriveOnRuntime(ep);
+                    await this.patchRaceUnlocked(state.id, {
+                      postBootStage: 'booting_comfy',
+                      message:
+                        drv.driveStatus === 'mounted'
+                          ? `已命中 ${accel} (${acct.label}) → [2/2] Drive 已挂载，正在冷启动 ComfyUI (:8188)...`
+                          : `已命中 ${accel} (${acct.label}) → 正在冷启动 ComfyUI (:8188)...`,
+                    });
+                    const booted = await this.bootComfyUiOnRuntime(ep, { autoMountDrive: false });
+                    await this.patchRaceUnlocked(state.id, {
+                      postBootStage: booted.comfyStatus === 'ready' ? 'ready' : 'failed',
+                      message:
+                        booted.comfyStatus === 'ready'
+                          ? `竞速与引擎就绪：${accel} (${ep}) · Drive 已挂载 · ComfyUI v${booted.comfyVersion || 'online'} ONLINE`
+                          : `已抢中 ${accel} (${ep})，但 ComfyUI 启动异常: ${booted.comfyError || '请点击实例卡片重试'}`,
+                    });
+                  } catch {
+                    await this.patchRaceUnlocked(state.id, {
+                      postBootStage: 'failed',
+                    }).catch(() => {});
+                  }
+                })();
               }
               return;
             }
 
             if (outcome.code === 'AUTH_ERROR' || outcome.code === 'QUOTA_412') {
               blockedAccounts.add(acct.id);
+              laneMap.set(acct.label, {
+                key: `${acct.id}:${specId}`,
+                account: acct.label,
+                gpu: gpuLabel,
+                attempts: laneAttempts,
+                state: 'blocked',
+                detail: outcome.message,
+                updatedAt: new Date().toISOString(),
+              });
               state.message = `${acct.label}: ${outcome.message}`;
-              await this.upsertRace({ ...state });
+              await syncStateNow();
               return;
             }
-            state.message = outcome.message;
-            await this.upsertRace({ ...state });
+            laneMap.set(acct.label, {
+              key: `${acct.id}:${specId}`,
+              account: acct.label,
+              gpu: gpuLabel,
+              attempts: laneAttempts,
+              state: 'retrying',
+              detail: `${outcome.message}，即将发起下一轮...`,
+              updatedAt: new Date().toISOString(),
+            });
+            state.message = `${acct.label}: ${outcome.message} (累计尝试 ${state.attempts} 次)`;
+            await syncStateNow();
             if (outcome.code === 'RATE_LIMITED') {
               await sleep(1800);
             }
@@ -1495,23 +1678,25 @@ export class ColabEngine {
         }),
       );
 
-      await this.upsertRace({ ...state });
+      await syncStateNow();
       if (state.wonCount >= state.targetCount) break;
       await sleep(750);
     }
 
     if (state.wonCount > 0) {
       state.status = 'won';
-      state.message = `竞速完成：已就绪 ${state.wonCount} 张 GPU (${state.wonEndpoints.join(', ')})`;
+      if (!state.autoMountComfy) {
+        state.message = `竞速完成：已就绪 ${state.wonCount} 张 GPU (${state.wonEndpoints.join(', ')})`;
+      }
     } else if (signal.aborted) {
       state.status = 'stopped';
       state.message = '抢卡已手动停止';
     } else {
       state.status = 'failed';
-      state.message = `抢卡超时（共尝试 ${state.attempts} 次，暂无库存）`;
+      state.message = `抢卡超时（共尝试 ${state.attempts} 次，当前暂无目标显卡库存）`;
     }
     state.finishedAt = new Date().toISOString();
-    await this.upsertRace(state);
+    await syncStateNow();
   }
 
   async stopRace(raceId?: string): Promise<ColabRaceJob | null> {

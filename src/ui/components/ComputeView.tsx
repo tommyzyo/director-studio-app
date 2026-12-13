@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Cloud,
@@ -19,9 +19,10 @@ import {
   Snowflake,
   Square,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
-import type { ComputeData, OverviewData } from '../types';
+import type { ColabRace, ComputeData, OverviewData } from '../types';
 import { useI18n } from '../lib/i18n';
 import { ColdStartCapsuleCard } from './ColdStartCapsuleCard';
 
@@ -69,6 +70,241 @@ function MeterBar({
         <div className="ds-meter-fill" data-tone={tone} style={{ width: `${pct}%` }} />
       </div>
     </div>
+  );
+}
+
+function formatDurationClock(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function laneTone(state: string): 'ok' | 'warn' | 'err' | 'info' | 'lime' | undefined {
+  if (state === 'won') return 'ok';
+  if (state === 'allocating') return 'lime';
+  if (state === 'probing') return 'info';
+  if (state === 'retrying') return 'warn';
+  if (state === 'blocked') return 'err';
+  return undefined;
+}
+
+function laneLabel(state: string, t: (zh: string, en: string) => string): string {
+  if (state === 'won') return t('已命中', 'WON');
+  if (state === 'allocating') return t('申请 VM 中', 'ALLOCATING');
+  if (state === 'probing') return t('握手中', 'PROBING');
+  if (state === 'retrying') return t('排队重冲', 'RETRYING');
+  if (state === 'blocked') return t('受限', 'BLOCKED');
+  return state.toUpperCase();
+}
+
+function LiveRacesSection({
+  races,
+  busyAction,
+  onAction,
+  t,
+}: {
+  races: ColabRace[];
+  busyAction: string | null;
+  onAction: (action: string, payload?: Record<string, unknown>) => Promise<Record<string, unknown> | void>;
+  t: (zh: string, en: string) => string;
+}) {
+  const hasLiveActivity = races.some(
+    (r) =>
+      r.status === 'racing' ||
+      r.postBootStage === 'mounting_drive' ||
+      r.postBootStage === 'booting_comfy',
+  );
+  const hasFinishedRaces = races.some((r) => r.status !== 'racing');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!hasLiveActivity) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasLiveActivity]);
+
+  return (
+    <section className="ds-card ds-stack">
+      <div className="ds-card-header">
+        <div className="ds-row" style={{ gap: 8 }}>
+          <h2 className="ds-card-title">{t('实时抢卡任务', 'Live & Recent Races')}</h2>
+          <span className="ds-badge">{races.length}</span>
+          {hasLiveActivity && (
+            <span className="ds-badge" data-tone="lime">
+              <Activity size={11} aria-hidden="true" style={{ marginRight: 3 }} />
+              {t('LIVE · 1.5s 实时遥测', 'LIVE · 1.5s Telemetry')}
+            </span>
+          )}
+        </div>
+
+        {hasFinishedRaces && (
+          <button
+            type="button"
+            className="ds-btn ds-btn-ghost"
+            disabled={busyAction === 'race_dismiss'}
+            onClick={() => void onAction('race_dismiss')}
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>{t('清除已结束记录', 'Clear Finished')}</span>
+          </button>
+        )}
+      </div>
+
+      {!races.length ? (
+        <p className="ds-muted">{t('暂无抢卡任务，点击上方「启动并发抢卡」开始。', 'No active races yet.')}</p>
+      ) : (
+        <div className="ds-stack">
+          {races.map((race) => {
+            const isBootingPostWin =
+              race.status === 'won' &&
+              (race.postBootStage === 'mounting_drive' || race.postBootStage === 'booting_comfy');
+            const isLive = race.status === 'racing' || isBootingPostWin;
+            const tone =
+              race.status === 'won'
+                ? isBootingPostWin
+                  ? 'info'
+                  : 'ok'
+                : race.status === 'racing'
+                  ? 'lime'
+                  : race.status === 'failed'
+                    ? 'err'
+                    : 'warn';
+
+            const startMs = Date.parse(race.startedAt);
+            const endMs =
+              race.status !== 'racing' && race.finishedAt
+                ? Date.parse(race.finishedAt)
+                : nowMs;
+            const liveElapsedSec = Number.isFinite(startMs) && Number.isFinite(endMs)
+              ? Math.max(race.status === 'racing' ? 0 : race.elapsedSec, Math.floor((endMs - startMs) / 1000))
+              : race.elapsedSec;
+            const budgetSec = race.maxDurationSec || 300;
+            const progressPct =
+              race.status === 'won'
+                ? isBootingPostWin
+                  ? race.postBootStage === 'booting_comfy'
+                    ? 82
+                    : 60
+                  : 100
+                : Math.min(99, Math.max(4, Math.round((liveElapsedSec / budgetSec) * 100)));
+
+            return (
+              <div
+                key={race.id}
+                className="ds-subcard ds-stack"
+                style={{
+                  gap: 8,
+                  borderColor: isLive ? 'var(--accent, #d2ff00)' : undefined,
+                }}
+              >
+                <div className="ds-between">
+                  <div className="ds-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <span className="ds-mono" style={{ fontWeight: 700 }}>{race.id}</span>
+                    <span className="ds-badge" data-tone={tone}>
+                      {isBootingPostWin
+                        ? race.postBootStage === 'mounting_drive'
+                          ? t('挂载 DRIVE 中', 'MOUNTING DRIVE')
+                          : t('冷启动 COMFY 中', 'BOOTING COMFY')
+                        : race.status.toUpperCase()}
+                    </span>
+                    <span className="ds-badge">{race.gpus.join(' / ')} ×{race.targetCount}</span>
+                    {race.account && <span className="ds-badge">{race.account}</span>}
+                    <span className="ds-badge ds-mono" data-tone={isLive ? 'lime' : undefined}>
+                      {t('尝试', 'Attempts')}: {race.attempts}
+                    </span>
+                    <span className="ds-badge ds-mono" data-tone={isLive ? 'info' : undefined}>
+                      {race.status === 'racing'
+                        ? `${formatDurationClock(liveElapsedSec)} / ${formatDurationClock(budgetSec)}`
+                        : `${liveElapsedSec}s`}
+                    </span>
+                  </div>
+
+                  <div className="ds-row" style={{ gap: 6 }}>
+                    {race.status === 'racing' ? (
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn-danger"
+                        disabled={busyAction === `race_stop:${race.id}`}
+                        onClick={() => void onAction('race_stop', { raceId: race.id })}
+                      >
+                        <Square size={12} aria-hidden="true" />
+                        <span>{t('停止抢卡', 'Stop Race')}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ds-btn ds-btn-ghost ds-btn-icon"
+                        title={t('移除此条记录', 'Dismiss race record')}
+                        onClick={() => void onAction('race_dismiss', { raceId: race.id })}
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isLive && (
+                  <div
+                    className="ds-meter-track"
+                    role="progressbar"
+                    aria-valuenow={progressPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={t('抢卡与启动进度', 'Race & boot progress')}
+                    style={{ height: 5 }}
+                  >
+                    <div
+                      className="ds-meter-fill"
+                      data-tone={isBootingPostWin ? undefined : undefined}
+                      style={{ width: `${progressPct}%`, transition: 'width 0.6s ease' }}
+                    />
+                  </div>
+                )}
+
+                <div className="ds-muted" style={{ fontSize: 12 }}>
+                  {race.message || t('竞速轮询中...', 'Polling Colab allocator...')}
+                </div>
+
+                {race.lanes && race.lanes.length > 0 && (isLive || race.status === 'failed') && (
+                  <div className="ds-stack" style={{ gap: 4 }}>
+                    {race.lanes.map((lane) => (
+                      <div
+                        key={lane.key}
+                        className="ds-between"
+                        style={{
+                          fontSize: 11.5,
+                          padding: '4px 8px',
+                          borderRadius: 6,
+                          background: 'var(--surface-2, rgba(255,255,255,0.03))',
+                        }}
+                      >
+                        <div className="ds-row" style={{ gap: 6, minWidth: 0 }}>
+                          <span className="ds-badge" data-tone={laneTone(lane.state)}>
+                            {laneLabel(lane.state, t)}
+                          </span>
+                          <span className="ds-mono" style={{ fontWeight: 600 }}>{lane.account}</span>
+                          <span className="ds-muted">· {lane.gpu}</span>
+                          <span className="ds-muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {lane.detail}
+                          </span>
+                        </div>
+                        <span className="ds-mono ds-muted" style={{ flexShrink: 0 }}>
+                          #{lane.attempts}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -559,55 +795,12 @@ export function ComputeView({
       </div>
 
       {/* Live Races */}
-      <section className="ds-card ds-stack">
-        <div className="ds-card-header">
-          <h2 className="ds-card-title">{t('实时抢卡任务', 'Live & Recent Races')}</h2>
-          <span className="ds-badge">{colab?.races.length ?? 0}</span>
-        </div>
-
-        {!colab?.races.length ? (
-          <p className="ds-muted">{t('暂无抢卡任务，点击上方「启动并发抢卡」开始。', 'No active races yet.')}</p>
-        ) : (
-          <div className="ds-stack">
-            {colab.races.map((race) => {
-              const tone =
-                race.status === 'won'
-                  ? 'ok'
-                  : race.status === 'racing'
-                    ? 'lime'
-                    : race.status === 'failed'
-                      ? 'err'
-                      : 'warn';
-              return (
-                <div key={race.id} className="ds-subcard ds-between">
-                  <div className="ds-stack" style={{ gap: 4 }}>
-                    <div className="ds-row">
-                      <span className="ds-mono" style={{ fontWeight: 700 }}>{race.id}</span>
-                      <span className="ds-badge" data-tone={tone}>{race.status.toUpperCase()}</span>
-                      <span className="ds-badge">{race.gpus.join(' / ')} ×{race.targetCount}</span>
-                      {race.account && <span className="ds-badge">{race.account}</span>}
-                    </div>
-                    <div className="ds-muted" style={{ fontSize: 12 }}>
-                      {race.message || t('竞速轮询中...', 'Polling Colab allocator...')} · {t('尝试', 'Attempts')}: {race.attempts} · {race.elapsedSec}s
-                    </div>
-                  </div>
-                  {race.status === 'racing' && (
-                    <button
-                      type="button"
-                      className="ds-btn ds-btn-danger"
-                      disabled={busyAction === `race_stop:${race.id}`}
-                      onClick={() => onAction('race_stop', { raceId: race.id })}
-                    >
-                      <Square size={12} aria-hidden="true" />
-                      <span>{t('停止抢卡', 'Stop Race')}</span>
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+      <LiveRacesSection
+        races={colab?.races ?? []}
+        busyAction={busyAction}
+        onAction={onAction}
+        t={t}
+      />
 
       {/* Active Colab Runtimes */}
       <section className="ds-card ds-stack">

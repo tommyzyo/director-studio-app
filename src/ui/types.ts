@@ -126,6 +126,16 @@ export interface ColabRuntime {
   expiresAt?: string;
 }
 
+export interface ColabRaceLane {
+  key: string;
+  account: string;
+  gpu: string;
+  attempts: number;
+  state: 'probing' | 'allocating' | 'retrying' | 'won' | 'blocked' | string;
+  detail: string;
+  updatedAt: string;
+}
+
 export interface ColabRace {
   id: string;
   status: 'racing' | 'won' | 'stopped' | 'failed';
@@ -135,9 +145,13 @@ export interface ColabRace {
   autoMountComfy?: boolean;
   attempts: number;
   elapsedSec: number;
+  maxDurationSec?: number;
+  postBootStage?: 'mounting_drive' | 'booting_comfy' | 'ready' | 'failed' | string;
+  lanes?: ColabRaceLane[];
   wonRuntimeId?: string;
   message?: string;
   startedAt: string;
+  finishedAt?: string;
 }
 
 export interface ColabPreset {
