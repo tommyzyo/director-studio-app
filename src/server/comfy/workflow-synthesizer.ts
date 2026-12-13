@@ -828,7 +828,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
             ...peTextGenImages,
             system_prompt: ['pe_sys', 0],
             prompt: ['pe_prompt', 0],
-            max_length: Number(params.pe_max_length ?? (isEdit ? 3584 : 4096)),
+            max_length: Number(params.pe_max_length ?? 12288),
             sampling_mode: 'on',
             'sampling_mode.temperature': 1.0,
             'sampling_mode.top_k': 20,
