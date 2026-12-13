@@ -591,6 +591,133 @@ export class BackendRegistry {
       }
     }
 
+    // Direct Colab Python execution fallback for VoxCPM2 when an already-running ComfyUI session lacks VoxCPM2UltimateClone
+    const voxNode = Object.values(workflowGraph).find(
+      (n) => n && typeof n === 'object' && n.class_type === 'VoxCPM2UltimateClone',
+    );
+    if (voxNode) {
+      let hasNativeVoxNode = true;
+      try {
+        const objRes = await colabEngine.callComfyHttpOnRuntime(
+          runtime.endpoint,
+          'GET',
+          '/object_info/VoxCPM2UltimateClone',
+          undefined,
+          10_000,
+        );
+        if (objRes.status === 200 && objRes.body && typeof objRes.body === 'object') {
+          hasNativeVoxNode = Boolean((objRes.body as Record<string, unknown>).VoxCPM2UltimateClone);
+        }
+      } catch {
+        hasNativeVoxNode = true;
+      }
+
+      if (!hasNativeVoxNode) {
+        const voxIn = ((voxNode.inputs as Record<string, unknown> | undefined) || {});
+        const promptId = `colab-vox-${crypto.randomUUID().slice(0, 10)}`;
+        const outFmt = String(voxIn.output_format ?? 'wav').toLowerCase() === 'mp3' ? 'mp3' : 'wav';
+        const prefix = String(voxIn.filename_prefix ?? 'voxcpm2').replace(/[^A-Za-z0-9._-]+/g, '_');
+        const outFilename = `${prefix}_${promptId.slice(0, 8)}.${outFmt}`;
+        options?.onProgress?.(25, `Colab ${runtime.accelerator} 正在执行 VoxCPM2 48kHz 角色语音合成...`);
+
+        const cfg = await colabEngine.getConfig();
+        const rootDir = cfg.driveRootPath.replace(/\/+$/, '');
+        const pyVox = [
+          'import inspect, json, os, random, re, shutil, subprocess, sys, urllib.request',
+          'from pathlib import Path',
+          `req = json.loads(${JSON.stringify(JSON.stringify(voxIn))})`,
+          `root_dir = Path(${JSON.stringify(rootDir)})`,
+          `out_filename = ${JSON.stringify(outFilename)}`,
+          'out_dir = (root_dir / "outputs") if (root_dir / "outputs").is_dir() else Path("/content/ComfyUI/output")',
+          'out_dir.mkdir(parents=True, exist_ok=True)',
+          'out_path = out_dir / out_filename',
+          'try:',
+          '    import voxcpm',
+          'except Exception:',
+          '    uv_bin = shutil.which("uv")',
+          '    cmd = [uv_bin, "pip", "install", "--system", "-q", "voxcpm", "soundfile"] if uv_bin else [sys.executable, "-m", "pip", "install", "-q", "voxcpm", "soundfile"]',
+          '    subprocess.run(cmd, check=False, timeout=180)',
+          'try:',
+          '    urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8188/free", data=b\'{"unload_models":true,"free_memory":true}\', headers={"Content-Type":"application/json"}, method="POST"), timeout=4)',
+          'except Exception: pass',
+          'import numpy as np, soundfile as sf, torch',
+          'from voxcpm import VoxCPM',
+          'local_m = next((str(p) for p in (root_dir / "models" / "voxcpm2", Path("/content/ComfyUI/models/voxcpm2")) if (p / "model.safetensors").is_file()), "openbmb/VoxCPM2")',
+          'model = VoxCPM.from_pretrained(local_m, load_denoiser=False, optimize=False, device="cuda" if torch.cuda.is_available() else "cpu")',
+          'clone_mode = str(req.get("clone_mode") or "voice_design")',
+          'txt = str(req.get("text") or "").strip()',
+          'if clone_mode in ("voice_design", "controllable"):',
+          '    ctrl = re.sub(r"[()（）]", "", str(req.get("control_instruction") or "")).strip()',
+          '    if ctrl: txt = f"({ctrl}){txt}"',
+          'seed = int(req.get("seed") or random.randint(1, 2147483647))',
+          'random.seed(seed); torch.manual_seed(seed)',
+          'kw = {"text": txt, "cfg_value": float(req.get("cfg_value") or 2.2), "inference_timesteps": int(req.get("inference_timesteps") or 20), "normalize": bool(req.get("normalize", True)), "denoise": False}',
+          'ref_a = str(req.get("ref_audio") or "").strip()',
+          'if ref_a and not os.path.isabs(ref_a) and (Path("/content/ComfyUI/input") / ref_a).is_file():',
+          '    ref_a = str(Path("/content/ComfyUI/input") / ref_a)',
+          'if clone_mode == "ultimate" and ref_a:',
+          '    kw["prompt_wav_path"] = ref_a; kw["reference_wav_path"] = ref_a; kw["prompt_text"] = str(req.get("prompt_text") or "")',
+          'elif clone_mode == "controllable" and ref_a:',
+          '    kw["reference_wav_path"] = ref_a',
+          'if "seed" in inspect.signature(model._generate).parameters: kw["seed"] = seed',
+          'wav = model.generate(**kw)',
+          'sr = int(getattr(model.tts_model, "sample_rate", 48000))',
+          'arr = wav.detach().cpu().float().numpy() if isinstance(wav, torch.Tensor) else np.asarray(wav, dtype=np.float32)',
+          'arr = np.squeeze(arr)',
+          'if out_filename.endswith(".mp3"):',
+          '    tmp_w = Path("/tmp/vox_out.wav"); sf.write(str(tmp_w), arr, sr, subtype="PCM_16")',
+          '    subprocess.run(["ffmpeg", "-y", "-i", str(tmp_w), "-q:a", "0", str(out_path)], check=True)',
+          'else:',
+          '    sf.write(str(out_path), arr, sr, subtype="PCM_16")',
+          'del model; torch.cuda.empty_cache()',
+          'print("VOX_OK=" + str(out_path))',
+        ].join('\n');
+
+        const pyRes = await colabEngine.executePythonOnColab(runtime.endpoint, pyVox, 300);
+        if (!pyRes.stdout.includes('VOX_OK=')) {
+          return {
+            promptId,
+            backendId: 'colab-cloud',
+            backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+            status: 'failed',
+            artifacts: [],
+            error: `Colab VoxCPM2 合成报错: ${(pyRes.error || pyRes.stdout).slice(-260)}`,
+          };
+        }
+
+        const mimeType = outFmt === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+        const finalized = await colabEngine.finalizeColabArtifactOnDrive(runtime.endpoint, outFilename, mimeType);
+        const artifact = {
+          filename: outFilename,
+          subfolder: '',
+          type: 'output',
+          storageLocation: 'google_drive' as const,
+          openUrl: finalized.openUrl,
+          driveFileId: finalized.driveFileId,
+          drivePath: finalized.drivePath,
+          accountEmail: finalized.accountEmail,
+          sizeBytes: finalized.sizeBytes,
+          mimeType,
+          viewUrl: finalized.openUrl,
+        };
+        options?.onProgress?.(100, 'Colab VoxCPM2 48kHz 角色干声直存 Google Drive 完成');
+        return {
+          promptId,
+          backendId: 'colab-cloud',
+          backendName: `Colab ${runtime.accelerator} (${runtime.accountLabel})`,
+          status: 'succeeded',
+          artifacts: [artifact],
+          primaryStorageLocation: 'google_drive',
+          primaryOpenUrl: finalized.openUrl,
+          primaryDriveFileId: finalized.driveFileId,
+          primaryDrivePath: finalized.drivePath,
+          primaryAccountEmail: finalized.accountEmail,
+          primarySizeBytes: finalized.sizeBytes,
+          primaryViewUrl: finalized.openUrl,
+        };
+      }
+    }
+
     // Adapt MiniMax-H3-Image T2I graph to Krea 2 Turbo automatically if Colab Drive capsule carries Krea 2 weights
     let effectiveGraph = workflowGraph;
     const node1 = workflowGraph['1'] as Record<string, unknown> | undefined;

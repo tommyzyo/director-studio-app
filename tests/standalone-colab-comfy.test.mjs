@@ -542,4 +542,78 @@ describe('Director Studio Standalone Colab-Primary Engine & Pluggable ComfyUI Ba
     });
     assert.equal(sup.structuredContent?.supervision?.length, 1);
   });
+
+  it('exposes the single unified cold-start capsule and synthesizes all 4 production workflow pillars', async () => {
+    const wf = await client.callTool({
+      name: 'app_studio_workflows',
+      arguments: { action: 'list' },
+    });
+    assert.equal(wf.structuredContent?.coldStart?.capsules?.length, 1, 'must store exactly ONE unified cold-start capsule');
+    assert.equal(wf.structuredContent?.coldStart?.capsules?.[0]?.capsuleId, 'cap_director_studio_unified');
+    assert.equal(wf.structuredContent?.models?.length, 6);
+    assert.equal(wf.structuredContent?.templates?.length, 6);
+    assert.equal(wf.structuredContent?.deployments?.length, 4);
+
+    // Pillar 1B: OBVPM 2× Detail-v1 Direct 2K Upscale
+    const upDry = await client.callTool({
+      name: 'studio_film_upscale',
+      arguments: { project: 'film_ep01', preset: 'upscale_detail_vae_2x_clean', compute: 'dry_run', wait: true },
+    });
+    assert.equal(upDry.structuredContent?.request?.status, 'succeeded');
+    assert.equal(upDry.structuredContent?.request?.result?.nodesCount, 5);
+
+    // Pillar 2: Multi-Ref Master Reframe Image Edit (<Picture 1..3>)
+    const editDry = await client.callTool({
+      name: 'studio_run_model',
+      arguments: {
+        modelId: 'minimax-h3-image/edit',
+        computePolicy: 'dry_run',
+        params: {
+          instruction: 'Reframe OTS medium close-up from <Picture 1> with <Picture 2> and <Picture 3>',
+          ref_images: ['master_wide.png', 'char_lead.png', 'char_envoy.png'],
+          target_aspect_ratio: '16:9',
+          megapixels: 4,
+        },
+        wait: true,
+      },
+    });
+    assert.equal(editDry.structuredContent?.request?.status, 'succeeded');
+    assert.equal(editDry.structuredContent?.workflowGraph?.['ref_align_3']?.class_type, 'ResizeImageMaskNode');
+
+    // Pillar 3: VoxCPM2 48kHz Voice Design & Ultimate Clone
+    const voxDry = await client.callTool({
+      name: 'studio_run_model',
+      arguments: {
+        modelId: 'voxcpm2/ultimate-clone',
+        computePolicy: 'dry_run',
+        params: {
+          text: '深夜雨声敲窗，电报刚刚译完。',
+          clone_mode: 'voice_design',
+          control_instruction: '30岁沉稳低沉男中音',
+        },
+        wait: true,
+      },
+    });
+    assert.equal(voxDry.structuredContent?.request?.status, 'succeeded');
+    assert.equal(voxDry.structuredContent?.workflowGraph?.['1']?.class_type, 'VoxCPM2UltimateClone');
+
+    // Pillar 4: ACE-Step 1.5 Turbo Film Score & Song
+    const aceDry = await client.callTool({
+      name: 'studio_run_model',
+      arguments: {
+        modelId: 'ace-step/1.5-turbo',
+        computePolicy: 'dry_run',
+        params: {
+          tags: '1913 noir chamber thriller score, solo cello, muted upright piano',
+          lyrics: '[instrumental]',
+          duration: 30,
+          bpm: 84,
+        },
+        wait: true,
+      },
+    });
+    assert.equal(aceDry.structuredContent?.request?.status, 'succeeded');
+    assert.equal(aceDry.structuredContent?.workflowGraph?.['2']?.class_type, 'TextEncodeAceStepAudio1.5');
+    assert.equal(aceDry.structuredContent?.workflowGraph?.['7']?.class_type, 'SaveAudioMP3');
+  });
 });

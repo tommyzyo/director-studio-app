@@ -163,6 +163,7 @@ export interface ColabPreset {
 
 export interface ColdStartModelDep {
   role: string;
+  pillar?: 'video' | 'image' | 'tts' | 'music' | 'shared' | string;
   filename: string;
   classType: string;
   inManifest: boolean;

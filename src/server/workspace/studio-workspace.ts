@@ -19,6 +19,8 @@ import {
   H3_DIRECTOR_CAPSULES,
   H3_MODELS,
   H3_TEMPLATES,
+  UNIFIED_CAPSULE_ID,
+  UNIFIED_CAPSULE_TEMPLATE_ID,
   type H3ColdStartCapsule,
   type H3DeploymentSpec,
   type H3ModelSpec,
@@ -348,19 +350,40 @@ export class StudioWorkspace {
 
   private async loadCatalogOverlay(): Promise<PersistedCatalogOverlay> {
     const fallback: PersistedCatalogOverlay = {
-      activeColdStartTemplateId: 'tpl_h3_hybrid_selflift_2x',
-      activeColdStartProfile: 'ten_eros',
+      activeColdStartTemplateId: UNIFIED_CAPSULE_TEMPLATE_ID,
+      activeColdStartProfile: 'director_all_in_one',
       customModels: [],
       customTemplates: [],
       deployments: [...H3_DEPLOYMENTS],
     };
     const raw = await readJsonFile<Partial<PersistedCatalogOverlay>>(this.catalogOverlayPath, fallback);
+    const legacyDeploymentIds = new Set([
+      'dep_d75459206b13',
+      'dep_2e71c686598f',
+      'dep_302ad2164d23',
+      'dep_7fc7b96f9953',
+      'dep_93ff64436800',
+      'dep_e8d6245d994a',
+      'dep_lora_cdba76dcdf',
+    ]);
+    let deployments = Array.isArray(raw.deployments) ? raw.deployments : fallback.deployments;
+    if (deployments.some((d) => legacyDeploymentIds.has(d.id))) {
+      const userCustomDeps = deployments.filter(
+        (d) => !legacyDeploymentIds.has(d.id) && !H3_DEPLOYMENTS.some((b) => b.id === d.id),
+      );
+      deployments = [...userCustomDeps, ...H3_DEPLOYMENTS];
+    }
+
+    const activeId = H3_COLD_START_CAPSULES.some((c) => c.templateId === raw.activeColdStartTemplateId)
+      ? raw.activeColdStartTemplateId!
+      : UNIFIED_CAPSULE_TEMPLATE_ID;
+
     return {
-      activeColdStartTemplateId: raw.activeColdStartTemplateId || fallback.activeColdStartTemplateId,
-      activeColdStartProfile: raw.activeColdStartProfile || fallback.activeColdStartProfile,
+      activeColdStartTemplateId: activeId,
+      activeColdStartProfile: H3_COLD_START_CAPSULES[0]?.preloadProfile || 'director_all_in_one',
       customModels: Array.isArray(raw.customModels) ? raw.customModels : [],
       customTemplates: Array.isArray(raw.customTemplates) ? raw.customTemplates : [],
-      deployments: Array.isArray(raw.deployments) ? raw.deployments : fallback.deployments,
+      deployments,
     };
   }
 
@@ -381,7 +404,7 @@ export class StudioWorkspace {
     return {
       activeTemplateId: active.templateId,
       activeProfile: active.preloadProfile || overlay.activeColdStartProfile,
-      strategy: 'minimal_base_plus_per_workflow_capsule',
+      strategy: 'single_unified_production_capsule',
       capsules: H3_COLD_START_CAPSULES,
     };
   }
@@ -392,11 +415,16 @@ export class StudioWorkspace {
   }> {
     return withDomainLock('ws:catalog', async () => {
       const overlay = await this.loadCatalogOverlay();
-      const hit = H3_COLD_START_CAPSULES.find(
-        (c) => c.templateId === templateOrCapsuleId || c.capsuleId === templateOrCapsuleId,
-      );
-      overlay.activeColdStartTemplateId = hit ? hit.templateId : templateOrCapsuleId;
-      if (hit?.preloadProfile) overlay.activeColdStartProfile = hit.preloadProfile;
+      const tplHit = H3_TEMPLATES.find((t) => t.id === templateOrCapsuleId);
+      const hit =
+        H3_COLD_START_CAPSULES.find(
+          (c) =>
+            c.templateId === templateOrCapsuleId ||
+            c.capsuleId === templateOrCapsuleId ||
+            (tplHit && c.capsuleId === tplHit.coldStartCapsuleId),
+        ) ?? H3_COLD_START_CAPSULES[0];
+      overlay.activeColdStartTemplateId = hit.templateId;
+      if (hit.preloadProfile) overlay.activeColdStartProfile = hit.preloadProfile;
       await this.saveCatalogOverlay(overlay);
       return {
         capsule: hit,
@@ -501,10 +529,10 @@ export class StudioWorkspace {
         stepsCount,
         defaultPolicy: input.defaultPolicy || 'colab_live',
         tags: ['Custom', `v${revision}`],
-        coldStartCapsuleId: 'cap_tpl_h3_hybrid_selflift_2x',
-        estimatedBootSec: 90,
-        weightGb: 24,
-        preloadModelsCount: 4,
+        coldStartCapsuleId: UNIFIED_CAPSULE_ID,
+        estimatedBootSec: H3_COLD_START_CAPSULES[0]?.bootSec ?? 85,
+        weightGb: H3_COLD_START_CAPSULES[0]?.weightGb ?? 76.4,
+        preloadModelsCount: H3_COLD_START_CAPSULES[0]?.models.length ?? 11,
         targetRuntime: 'colab_cuda_g4' as const,
         rawWorkflow: input.rawWorkflow ?? prev?.rawWorkflow,
         revision,
@@ -538,7 +566,12 @@ export class StudioWorkspace {
         computePolicy: input.computePolicy || 'colab_tier',
         colabGpuTier: input.colabGpuTier || 'G4',
         estimatedVramGb: 48,
-        modality: input.modelId.includes('image') ? 'image' : 'video',
+        modality:
+          input.modelId.includes('voxcpm2') || input.modelId.includes('ace-step')
+            ? 'audio'
+            : input.modelId.includes('image')
+              ? 'image'
+              : 'video',
         note: input.note?.trim() || 'Standalone Serverless Deployment',
       };
       overlay.deployments = [dep, ...overlay.deployments];
@@ -797,7 +830,31 @@ export class StudioWorkspace {
           });
         }
 
-        const execRes = await backendRegistry.executeComfyGraph(target, synth.workflow, {
+        // Auto-upload any local absolute media files referenced by LoadImage / LoadAudio / VHS_LoadVideo / VoxCPM2UltimateClone
+        const runtimeWorkflow = JSON.parse(JSON.stringify(synth.workflow)) as Record<string, Record<string, unknown>>;
+        for (const node of Object.values(runtimeWorkflow)) {
+          const ct = String(node.class_type || '');
+          const nInputs = (node.inputs as Record<string, unknown> | undefined) || {};
+          for (const key of ['image', 'audio', 'video', 'ref_audio']) {
+            if (
+              (ct === 'LoadImage' || ct === 'LoadAudio' || ct === 'VHS_LoadVideo' || ct === 'VoxCPM2UltimateClone') &&
+              typeof nInputs[key] === 'string' &&
+              path.isAbsolute(nInputs[key] as string) &&
+              fsSync.existsSync(nInputs[key] as string)
+            ) {
+              const localFile = nInputs[key] as string;
+              const uploaded = await backendRegistry.uploadInputImage(
+                target,
+                localFile,
+                `ds_${reqId.slice(-6)}_${path.basename(localFile)}`,
+                input.colabAccountId,
+              );
+              nInputs[key] = uploaded;
+            }
+          }
+        }
+
+        const execRes = await backendRegistry.executeComfyGraph(target, runtimeWorkflow, {
           colabAccountId: input.colabAccountId,
           keepWarm: input.keepWarm,
           timeoutMs: input.timeoutMs,
@@ -1195,42 +1252,138 @@ export class StudioWorkspace {
       let rpDriveFileId: string | undefined;
       let rpAccountEmail: string | undefined;
 
-      // Optional live GPU `.safetensors` RefPack encoding on active ComfyUI (Colab Cloud or Local ComfyUI)
-      if (!isScene && body.encodeOnGpu === true && sourcePath && fsSync.existsSync(sourcePath)) {
+      // Optional live GPU `.safetensors` RefPack encoding on active ComfyUI (image / audio / video motion)
+      const sourcePaths: string[] = Array.isArray(body.sourcePaths)
+        ? body.sourcePaths.map(String).filter((p) => p.trim() && fsSync.existsSync(p.trim()))
+        : sourcePath && fsSync.existsSync(sourcePath)
+          ? [sourcePath]
+          : [];
+
+      if (!isScene && body.encodeOnGpu === true && sourcePaths.length > 0) {
         const target = await backendRegistry.resolveTargetBackend({
           backendId: typeof body.backendId === 'string' ? body.backendId : undefined,
           policy: typeof body.computePolicy === 'string' ? body.computePolicy : undefined,
           vramRequiredGb: 16,
         });
         if (target.mode === 'colab' || target.mode === 'comfyui') {
-          const uploadedImg = await backendRegistry.uploadInputImage(
-            target,
-            sourcePath,
-            `refpack_src_${cleanBase}${path.extname(sourcePath) || '.png'}`,
-          );
-          const encodeGraph: Record<string, Record<string, unknown>> = {
-            '1': { class_type: 'VAELoader', inputs: { vae_name: 'minimax_h3_video_vae_fp16.safetensors' } },
-            '2': { class_type: 'LoadImage', inputs: { image: uploadedImg } },
-            '3': {
+          const roleStr = String(body.role || '').toLowerCase();
+          const firstExt = path.extname(sourcePaths[0]).toLowerCase();
+          const inferredKind: 'image' | 'audio' | 'video' =
+            body.kind === 'audio' ||
+            roleStr === 'audio' ||
+            ['.wav', '.mp3', '.flac', '.m4a', '.ogg'].includes(firstExt)
+              ? 'audio'
+              : body.kind === 'video' ||
+                  roleStr === 'motion' ||
+                  roleStr === 'video' ||
+                  ['.mp4', '.mov', '.webm', '.mkv'].includes(firstExt)
+                ? 'video'
+                : 'image';
+
+          const displayName = String(body.name || cleanBase);
+          const refMp = Number(body.referenceMegapixels ?? 1.0);
+          const encodeGraph: Record<string, Record<string, unknown>> = {};
+
+          if (inferredKind === 'audio') {
+            const uploadedAudio = await backendRegistry.uploadInputImage(
+              target,
+              sourcePaths[0],
+              `refpack_aud_${cleanBase}${firstExt || '.wav'}`,
+            );
+            encodeGraph['audio_vae'] = {
+              class_type: 'VAELoader',
+              inputs: { vae_name: 'minimax_h3_audio_vae_fp32.safetensors' },
+            };
+            encodeGraph['load_audio'] = {
+              class_type: 'LoadAudio',
+              inputs: { audio: uploadedAudio },
+            };
+            encodeGraph['encode'] = {
+              class_type: 'BExplainsH3EncodeAudio',
+              inputs: {
+                audio_vae: ['audio_vae', 0],
+                audio: ['load_audio', 0],
+                name: displayName,
+              },
+            };
+          } else if (inferredKind === 'video') {
+            const uploadedVideo = await backendRegistry.uploadInputImage(
+              target,
+              sourcePaths[0],
+              `refpack_vid_${cleanBase}${firstExt || '.mp4'}`,
+            );
+            encodeGraph['vae'] = {
+              class_type: 'VAELoader',
+              inputs: { vae_name: 'minimax_h3_video_vae_fp16.safetensors' },
+            };
+            encodeGraph['load_video'] = {
+              class_type: 'VHS_LoadVideo',
+              inputs: {
+                video: uploadedVideo,
+                force_rate: 0,
+                custom_width: 0,
+                custom_height: 0,
+                frame_load_cap: 0,
+                skip_first_frames: 0,
+                select_every_nth: 1,
+              },
+            };
+            encodeGraph['encode'] = {
+              class_type: 'BExplainsH3EncodeVideo',
+              inputs: {
+                vae: ['vae', 0],
+                frames: ['load_video', 0],
+                fps: Number(body.fps ?? 24),
+                name: displayName,
+                reference_megapixels: refMp,
+                frame_policy: body.framePolicy === 'trim tail' ? 'trim tail' : 'pad final frame',
+              },
+            };
+          } else {
+            encodeGraph['vae'] = {
+              class_type: 'VAELoader',
+              inputs: { vae_name: 'minimax_h3_video_vae_fp16.safetensors' },
+            };
+            const uploadedImgs: string[] = [];
+            for (let i = 0; i < sourcePaths.length; i += 1) {
+              const ext = path.extname(sourcePaths[i]) || '.png';
+              uploadedImgs.push(
+                await backendRegistry.uploadInputImage(target, sourcePaths[i], `refpack_img_${cleanBase}_${i}${ext}`),
+              );
+            }
+            uploadedImgs.forEach((imgName, idx) => {
+              encodeGraph[`img_${idx}`] = { class_type: 'LoadImage', inputs: { image: imgName } };
+            });
+            let batchOut: [string, number] = ['img_0', 0];
+            for (let idx = 1; idx < uploadedImgs.length; idx += 1) {
+              const bId = `batch_${idx}`;
+              encodeGraph[bId] = {
+                class_type: 'ImageBatch',
+                inputs: { image1: batchOut, image2: [`img_${idx}`, 0] },
+              };
+              batchOut = [bId, 0];
+            }
+            encodeGraph['encode'] = {
               class_type: 'BExplainsH3EncodeImages',
               inputs: {
-                vae: ['1', 0],
-                images: ['2', 0],
-                name: String(body.name || cleanBase),
-                reference_megapixels: Number(body.referenceMegapixels ?? 1.0),
+                vae: ['vae', 0],
+                images: batchOut,
+                name: displayName,
+                reference_megapixels: refMp,
               },
-            },
-            '4': {
-              class_type: 'BExplainsSaveRefPack',
-              inputs: {
-                refpack: ['3', 0],
-                filename,
-                overwrite: true,
-              },
+            };
+          }
+
+          encodeGraph['save'] = {
+            class_type: 'BExplainsSaveRefPack',
+            inputs: {
+              refpack: ['encode', 0],
+              filename,
+              overwrite: true,
             },
           };
           const execRes = await backendRegistry.executeComfyGraph(target, encodeGraph, {
-            timeoutMs: 180_000,
+            timeoutMs: 240_000,
           });
           if (execRes.status === 'failed') {
             throw new Error(execRes.error || `GPU 编码 RefPack (${filename}) 失败`);

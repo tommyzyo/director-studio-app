@@ -402,7 +402,7 @@ export function registerAgentStudioTools(server: McpServer): void {
       try {
         const mergedParams = { ...(args.params ?? {}), ...(args.input ?? {}) };
         const wait = args.wait ?? (typeof mergedParams.wait === 'boolean' ? mergedParams.wait : false);
-        const { request } = await studioWorkspace.submitJob({
+        const { request, workflowGraph } = await studioWorkspace.submitJob({
           product: 'model_api',
           modelId: args.modelId,
           params: mergedParams,
@@ -419,6 +419,7 @@ export function registerAgentStudioTools(server: McpServer): void {
         return jsonResult(`Request ${request.id} (${request.status}) on ${request.backendLabel || 'router'}`, {
           ok: request.status !== 'failed',
           request,
+          ...(request.backendId === 'dry-run' ? { workflowGraph } : {}),
         });
       } catch (err) {
         return errorResult((err as Error).message);
@@ -488,7 +489,9 @@ export function registerAgentStudioTools(server: McpServer): void {
       const wf = await studioWorkspace.getWorkflowsData();
       const tpl = wf.templates.find((t) => t.id === args.workflowId);
       if (!tpl) return errorResult(`Workflow not found: ${args.workflowId}`);
-      const capsule = wf.coldStart.capsules.find((c) => c.templateId === tpl.id);
+      const capsule =
+        wf.coldStart.capsules.find((c) => c.capsuleId === tpl.coldStartCapsuleId || c.templateId === tpl.id) ??
+        wf.coldStart.capsules[0];
       return jsonResult(`Workflow ${tpl.id}`, { template: tpl, capsule });
     },
   );
@@ -589,7 +592,8 @@ export function registerAgentStudioTools(server: McpServer): void {
     'studio_capsules',
     {
       title: 'Director Capsules & Cold-Start Profiles',
-      description: 'List or invoke standardized production capsules (image.generate, image.edit, video.clip, etc.).',
+      description:
+        'List or invoke standardized production capsules (video.obvpm_shot, video.obvpm_upscale_2k, image.generate, image.master_reframe, audio.voxcpm2_tts, audio.acestep_music).',
       inputSchema: {
         action: z.enum(['list', 'invoke', 'activate_cold_start']).default('list'),
         capsule: z.string().optional(),

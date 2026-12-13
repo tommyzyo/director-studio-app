@@ -105,7 +105,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
     if (!newDepName.trim()) return;
     await onAction('create_deployment', {
       name: newDepName.trim(),
-      modelId: newDepModel || models[0]?.id || 'workflow/hybrid-selflift-2x',
+      modelId: newDepModel || models[0]?.id || 'minimax-h3-obvpm/generate',
     });
     setNewDepName('');
   };
@@ -114,16 +114,16 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
     <div className="ds-stack">
       <div className="ds-subtabs" role="tablist" aria-label={t('模型与工作流子视图', 'Models and Workflows Views')}>
         <button type="button" role="tab" aria-selected={subTab === 'models'} className="ds-subtab" onClick={() => setSubTab('models')}>
-          {t('H3 模型广场', 'Model Hub')} ({models.length})
+          {t('制片核心模型', 'Core Models')} ({models.length})
         </button>
         <button type="button" role="tab" aria-selected={subTab === 'templates'} className="ds-subtab" onClick={() => setSubTab('templates')}>
-          {t('典型工作流模板', 'Workflow Templates')} ({templates.length})
+          {t('四大工作流模板', 'Workflow Templates')} ({templates.length})
         </button>
         <button type="button" role="tab" aria-selected={subTab === 'deployments'} className="ds-subtab" onClick={() => setSubTab('deployments')}>
           {t('无服务器端点', 'Deployments')} ({deployments.length})
         </button>
         <button type="button" role="tab" aria-selected={subTab === 'capsules'} className="ds-subtab" onClick={() => setSubTab('capsules')}>
-          {t('能力 & Colab 冷启动胶囊', 'Capsules & Cold-Start')} ({capsules.length + (data?.coldStart?.capsules.length ?? 0)})
+          {t('唯一冷启动胶囊', 'Unified Cold-Start')} ({data?.coldStart?.capsules.length ?? 1})
         </button>
       </div>
 
@@ -131,7 +131,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
         <div className="ds-grid-2">
           <section className="ds-card ds-stack">
             <div className="ds-card-header">
-              <h2 className="ds-card-title">{t('MiniMax-H3 与后处理模型目录', 'Director Studio Model Catalog')}</h2>
+              <h2 className="ds-card-title">{t('全栈制片四大核心模型目录 (视频 · 生图 · 配音 · 配乐)', 'Unified 4-Pillar Production Model Catalog')}</h2>
               <span className="ds-badge">{filteredModels.length} / {models.length}</span>
             </div>
 
@@ -160,7 +160,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
                   className="ds-input"
                   value={modelSearch}
                   onChange={(e) => setModelSearch(e.target.value)}
-                  placeholder={t('筛选模型名 / OBVPM / Hybrid / V8d / TenEros...', 'Filter models...')}
+                  placeholder={t('筛选 OBVPM / H3 Image / VoxCPM2 / ACE 1.5...', 'Filter models...')}
                 />
               </div>
             </div>
@@ -308,7 +308,7 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
                   style={{ paddingLeft: 28 }}
                   value={templateSearch}
                   onChange={(e) => setTemplateSearch(e.target.value)}
-                  placeholder={t('搜索 OBVPM / Hybrid / V8d / TenEros...', 'Search templates...')}
+                  placeholder={t('搜索 OBVPM / 生图 / VoxCPM2 / ACE 1.5...', 'Search templates...')}
                 />
               </div>
               <span className="ds-badge">{filteredTemplates.length} / {templates.length}</span>
@@ -463,11 +463,17 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
 
       {subTab === 'capsules' && (
         <div className="ds-stack">
+          <ColdStartCapsuleCard
+            coldStart={data?.coldStart}
+            focusedTemplateId={focusedCapsuleTemplateId}
+            onActivate={(templateId) => onAction('activate_capsule', { templateId })}
+          />
+
           <section className="ds-card ds-stack">
             <div className="ds-card-header">
               <h2 className="ds-card-title">
                 <Box size={15} aria-hidden="true" />
-                <span>{t('H3 / OBVPM 原子能力胶囊 (Director API Capsules)', 'H3 / OBVPM Atomic Director Capsules')}</span>
+                <span>{t('四大制片工作流原子调用胶囊 (Director API Capsules)', '4-Pillar Atomic Director Capsules')}</span>
               </h2>
               <span className="ds-badge">{capsules.length}</span>
             </div>
@@ -504,12 +510,6 @@ export function ModelsWorkflowsView({ data, onAction }: ModelsWorkflowsViewProps
               ))}
             </div>
           </section>
-
-          <ColdStartCapsuleCard
-            coldStart={data?.coldStart}
-            focusedTemplateId={focusedCapsuleTemplateId}
-            onActivate={(templateId) => onAction('activate_capsule', { templateId })}
-          />
         </div>
       )}
     </div>

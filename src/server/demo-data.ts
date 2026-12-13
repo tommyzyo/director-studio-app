@@ -11,6 +11,7 @@ import {
   H3_DIRECTOR_CAPSULES,
   H3_MODELS,
   H3_TEMPLATES,
+  UNIFIED_CAPSULE_TEMPLATE_ID,
   type H3ColdStartCapsule,
   type H3DeploymentSpec,
   type H3DirectorCapsuleSpec,
@@ -329,13 +330,13 @@ function createInitialState(): DemoState {
       {
         id: 'req-wf-090',
         product: 'workflow',
-        model: 'workflow/hybrid-selflift-2x',
+        model: 'minimax-h3-obvpm/generate',
         status: 'queued',
-        prompt: 'Hybrid B25-49 SelfLift 2X 全能生产流 + 2X Detail VAE (tpl_h3_hybrid_selflift_2x).',
+        prompt: 'OBVPM v5 SweetsmileV2 9步 Few-Step Sigma + Sol-Attn + 角色/声纹 RefPacks (tpl_minimax_h3_obvpm_generate).',
         progress: 0,
         createdAt: tenMinAgo,
         updatedAt: tenMinAgo,
-        payload: { templateId: 'tpl_h3_hybrid_selflift_2x', policy: 'colab_live' },
+        payload: { templateId: 'tpl_minimax_h3_obvpm_generate', policy: 'colab_live' },
       },
       {
         id: 'req-vlog-089',
@@ -672,8 +673,8 @@ function createInitialState(): DemoState {
     deployments: structuredClone(H3_DEPLOYMENTS),
     capsules: structuredClone(H3_DIRECTOR_CAPSULES),
     coldStartCapsules: structuredClone(H3_COLD_START_CAPSULES),
-    activeColdStartTemplateId: 'tpl_h3_hybrid_selflift_2x',
-    activeColdStartProfile: 'ten_eros',
+    activeColdStartTemplateId: UNIFIED_CAPSULE_TEMPLATE_ID,
+    activeColdStartProfile: 'director_all_in_one',
   };
 }
 
@@ -722,7 +723,7 @@ function buildRacerDashboard() {
     coldStart: {
       activeTemplateId: state.activeColdStartTemplateId,
       activeProfile: state.activeColdStartProfile,
-      strategy: 'minimal_base_plus_per_workflow_capsule',
+      strategy: 'single_unified_production_capsule',
       capsules: state.coldStartCapsules,
     },
   };
@@ -836,7 +837,14 @@ function handleColabAction(body: Record<string, unknown>): { status: number; bod
 
     case 'activate_capsule': {
       const templateId = String(body.templateId || state.activeColdStartTemplateId);
-      const cap = state.coldStartCapsules.find((c) => c.templateId === templateId || c.capsuleId === templateId);
+      const tpl = state.templates.find((t) => t.id === templateId);
+      const cap =
+        state.coldStartCapsules.find(
+          (c) =>
+            c.templateId === templateId ||
+            c.capsuleId === templateId ||
+            (tpl && c.capsuleId === tpl.coldStartCapsuleId),
+        ) ?? state.coldStartCapsules[0];
       if (!cap) {
         return { status: 404, body: { error: `Cold-start capsule not found: ${templateId}` } };
       }
@@ -1197,7 +1205,7 @@ export function handleDemoRequest(
     state.requests.unshift({
       id: reqId,
       product: 'film',
-      model: 'workflow/hybrid-selflift-2x',
+      model: 'minimax-h3-obvpm/upscale',
       status: 'running',
       prompt: `Final master render (${String(payload.projectId || state.activeProjectId)})`,
       progress: 18,
@@ -1260,7 +1268,7 @@ export function handleDemoRequest(
   }
   const modelRunMatch = pathname.match(/^\/api\/personal\/workspace\/studio\/models\/([^/]+)\/run$/);
   if (modelRunMatch && method === 'POST') {
-    const modelId = modelRunMatch[1];
+    const modelId = decodeURIComponent(modelRunMatch[1]);
     const model = state.models.find((m) => m.id === modelId);
     const reqId = makeId('req-model');
     const createdReq: DemoRequestItem = {

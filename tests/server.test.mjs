@@ -277,27 +277,31 @@ describe('Director Studio MCP App Server (stdio + demo mode)', () => {
       name: 'app_studio_workflows',
       arguments: {
         action: 'run_model',
-        modelId: 'workflow/hybrid-selflift-2x',
+        modelId: 'minimax-h3-obvpm/generate',
         policy: 'colab_live',
-        params: { durationSeconds: 6 },
+        params: { durationSeconds: 5.88, preset: 'sweetsmile_v2_9step_hq' },
       },
     });
     assert.ok(modelRun.structuredContent?.lastResult?.request?.id);
-    assert.equal(modelRun.structuredContent?.models?.length, 25);
-    assert.equal(modelRun.structuredContent?.templates?.length, 19);
-    assert.equal(modelRun.structuredContent?.capsules?.length, 5);
-    assert.equal(modelRun.structuredContent?.coldStart?.capsules?.length, 19);
+    assert.equal(modelRun.structuredContent?.models?.length, 6);
+    assert.equal(modelRun.structuredContent?.templates?.length, 6);
+    assert.equal(modelRun.structuredContent?.capsules?.length, 6);
+    assert.equal(modelRun.structuredContent?.coldStart?.capsules?.length, 1);
+    assert.equal(
+      modelRun.structuredContent?.coldStart?.activeTemplateId,
+      'tpl_director_studio_unified',
+    );
 
     const createdDep = await client.callTool({
       name: 'app_studio_workflows',
-      arguments: { action: 'create_deployment', name: 'canary-worker', modelId: 'workflow/hybrid-selflift-2x' },
+      arguments: { action: 'create_deployment', name: 'canary-worker', modelId: 'minimax-h3-obvpm/generate' },
     });
     const dep = createdDep.structuredContent?.deployments?.find((d) => d.name === 'canary-worker');
     assert.ok(dep);
 
     const invoked = await client.callTool({
       name: 'app_studio_workflows',
-      arguments: { action: 'invoke_capsule', capsuleId: 'video.clip' },
+      arguments: { action: 'invoke_capsule', capsuleId: 'video.obvpm_shot' },
     });
     assert.equal(invoked.structuredContent?.lastResult?.ok, true);
 
@@ -305,13 +309,16 @@ describe('Director Studio MCP App Server (stdio + demo mode)', () => {
       name: 'app_studio_compute_action',
       arguments: { action: 'activate_capsule', templateId: 'tpl_minimax_h3_obvpm_upscale' },
     });
-    assert.equal(activatedCompute.structuredContent?.compute?.coldStart?.activeTemplateId, 'tpl_minimax_h3_obvpm_upscale');
+    assert.equal(
+      activatedCompute.structuredContent?.compute?.coldStart?.activeTemplateId,
+      'tpl_director_studio_unified',
+    );
 
     const activatedWf = await client.callTool({
       name: 'app_studio_workflows',
-      arguments: { action: 'activate_capsule', templateId: 'tpl_8e935428e9' },
+      arguments: { action: 'activate_capsule', templateId: 'tpl_director_studio_unified' },
     });
-    assert.equal(activatedWf.structuredContent?.coldStart?.activeTemplateId, 'tpl_8e935428e9');
+    assert.equal(activatedWf.structuredContent?.coldStart?.activeTemplateId, 'tpl_director_studio_unified');
   });
 
   it('persists settings in DIRECTOR_STUDIO_APP_DATA_DIR', async () => {

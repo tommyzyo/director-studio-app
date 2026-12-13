@@ -17,6 +17,7 @@ import {
   H3_DIRECTOR_CAPSULES,
   H3_MODELS,
   H3_TEMPLATES,
+  UNIFIED_CAPSULE_TEMPLATE_ID,
 } from '../../shared/h3-catalog';
 
 function makeSvgPreview(title: string, subtitle: string, accent = '#d2ff00', bg = '#101116'): string {
@@ -46,9 +47,9 @@ function nowIso(): string {
 }
 
 const demoColdStart: ColdStartState = {
-  activeTemplateId: 'tpl_h3_hybrid_selflift_2x',
-  activeProfile: 'ten_eros',
-  strategy: 'minimal_base_plus_per_workflow_capsule',
+  activeTemplateId: UNIFIED_CAPSULE_TEMPLATE_ID,
+  activeProfile: 'director_all_in_one',
+  strategy: 'single_unified_production_capsule',
   capsules: structuredClone(H3_COLD_START_CAPSULES),
 };
 
@@ -186,7 +187,7 @@ const demoRequests: RequestsData = {
   tasks: [
     {
       id: 'task-capsule-sync',
-      title: '同步 Colab G4 冷启动胶囊 · tpl_h3_hybrid_selflift_2x (51.0 GB)',
+      title: '同步 Colab G4 全栈制片统一冷启动胶囊 · tpl_director_studio_unified (76.4 GB)',
       kind: 'cold_start_sync',
       status: 'running',
       progress: 75,
@@ -667,7 +668,7 @@ export async function runDemoTool<T = unknown>(
     case 'app_studio_workflows': {
       const action = String(args.action ?? 'list');
       if (action === 'run_model') {
-        const modelId = String(args.modelId ?? 'workflow/hybrid-selflift-2x');
+        const modelId = String(args.modelId ?? 'minimax-h3-obvpm/generate');
         const policy = String(args.policy ?? 'colab_live');
         demoRequests.requests.unshift({
           id: `req-model-${Date.now().toString().slice(-4)}`,
@@ -680,7 +681,7 @@ export async function runDemoTool<T = unknown>(
           payload: { policy, ...(args.params as Record<string, unknown> | undefined) },
         });
       } else if (action === 'submit_task') {
-        const templateId = String(args.templateId ?? 'tpl_h3_hybrid_selflift_2x');
+        const templateId = String(args.templateId ?? 'tpl_minimax_h3_obvpm_generate');
         const policy = String(args.policy ?? 'colab_live');
         demoRequests.tasks.unshift({
           id: `task-${Date.now().toString().slice(-4)}`,
@@ -704,7 +705,7 @@ export async function runDemoTool<T = unknown>(
         demoWorkflows.deployments.unshift({
           id: `dep-${Date.now().toString().slice(-4)}`,
           name,
-          modelId: String(args.modelId ?? 'workflow/hybrid-selflift-2x'),
+          modelId: String(args.modelId ?? 'minimax-h3-obvpm/generate'),
           status: 'active',
           endpoint: `/api/studio/v1/deployments/${name}/inference`,
           invocations24h: 0,
@@ -712,7 +713,9 @@ export async function runDemoTool<T = unknown>(
         });
       } else if (action === 'activate_capsule') {
         const templateId = String(args.templateId ?? demoColdStart.activeTemplateId);
-        const cap = demoColdStart.capsules.find((c) => c.templateId === templateId || c.capsuleId === templateId);
+        const cap =
+          demoColdStart.capsules.find((c) => c.templateId === templateId || c.capsuleId === templateId) ??
+          demoColdStart.capsules[0];
         if (cap) {
           demoColdStart.activeTemplateId = cap.templateId;
           demoColdStart.activeProfile = cap.preloadProfile ?? demoColdStart.activeProfile;

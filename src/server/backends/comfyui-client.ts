@@ -133,14 +133,23 @@ async function waitPortOpen(port: number, timeoutMs = 8_000): Promise<boolean> {
   return false;
 }
 
-async function resolveEffectiveBaseUrl(backend: ComfyNodeBackendConfig): Promise<string> {
+async function resolveEffectiveBaseUrl(
+  backend: ComfyNodeBackendConfig,
+  overrideRemotePort?: number,
+): Promise<string> {
   const tunnel = backend.sshTunnel;
   if (!tunnel?.target?.trim()) {
-    return backend.baseUrl.replace(/\/+$/, '');
+    const clean = backend.baseUrl.replace(/\/+$/, '');
+    if (overrideRemotePort) {
+      const u = new URL(clean);
+      u.port = String(overrideRemotePort);
+      return u.toString().replace(/\/+$/, '');
+    }
+    return clean;
   }
 
   const remoteHost = tunnel.remoteHost?.trim() || '127.0.0.1';
-  const remotePort = tunnel.remotePort || 8188;
+  const remotePort = overrideRemotePort || tunnel.remotePort || 8188;
   const key = `${tunnel.target.trim()}->${remoteHost}:${remotePort}`;
   const existing = activeTunnels.get(key);
   if (existing && existing.proc.exitCode === null && existing.expiresAtMs > Date.now()) {
@@ -410,6 +419,94 @@ export async function executeWorkflowOnComfyNode(
   },
 ): Promise<ComfyExecutionResult> {
   const base = await resolveEffectiveBaseUrl(backend);
+
+  // Check if this is a VoxCPM2 TTS graph and whether ComfyUI natively hosts VoxCPM2UltimateClone
+  const voxNode = Object.values(workflowGraph).find(
+    (n) => n && typeof n === 'object' && n.class_type === 'VoxCPM2UltimateClone',
+  );
+  if (voxNode) {
+    let hasNativeNode = true;
+    try {
+      const objRes = await undiciFetch(`${base}/object_info/VoxCPM2UltimateClone`, {
+        headers: buildHeaders(backend),
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (objRes.ok) {
+        const objBody = (await objRes.json()) as Record<string, unknown>;
+        hasNativeNode = Boolean(objBody.VoxCPM2UltimateClone);
+      }
+    } catch {
+      hasNativeNode = true;
+    }
+
+    if (!hasNativeNode) {
+      const voxIn = ((voxNode.inputs as Record<string, unknown> | undefined) || {});
+      const voxBase =
+        process.env.VOXCPM2_BASE_URL?.trim().replace(/\/+$/, '') ||
+        (await resolveEffectiveBaseUrl(backend, 8195));
+      const promptId = `vox-${crypto.randomUUID().slice(0, 12)}`;
+      const outFmt = String(voxIn.output_format ?? 'wav').toLowerCase() === 'mp3' ? 'mp3' : 'wav';
+      options?.onProgress?.(25, `正在调用 ${backend.name} VoxCPM2 48kHz 语音合成 (:8195)...`);
+
+      const ttsRes = await undiciFetch(`${voxBase}/v1/ultimate-clone`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: String(voxIn.text ?? ''),
+          ref_audio_path: String(voxIn.ref_audio ?? '').trim() || null,
+          prompt_text: String(voxIn.prompt_text ?? '').trim() || null,
+          auto_asr: true,
+          clone_mode: String(voxIn.clone_mode ?? 'voice_design'),
+          control_instruction: String(voxIn.control_instruction ?? '').trim() || null,
+          cfg_value: Number(voxIn.cfg_value ?? 2.2),
+          inference_timesteps: Number(voxIn.inference_timesteps ?? 20),
+          denoise: Boolean(voxIn.denoise ?? false),
+          normalize: voxIn.normalize !== false,
+          seed: typeof voxIn.seed === 'number' ? voxIn.seed : null,
+          output_format: outFmt,
+        }),
+        signal: AbortSignal.timeout(options?.timeoutMs ?? 180_000),
+      });
+
+      if (!ttsRes.ok) {
+        const errBody = await ttsRes.text().catch(() => '');
+        throw new Error(`VoxCPM2 (:8195) 合成失败 (${ttsRes.status}): ${scrubSecrets(errBody.slice(0, 220))}`);
+      }
+
+      const audioBuf = Buffer.from(await ttsRes.arrayBuffer());
+      const outDir = await ensurePrivateDir(path.join(resolvePluginDataDir(), 'workspace', 'outputs'), 0o700);
+      const prefix = String(voxIn.filename_prefix ?? 'voxcpm2').replace(/[^A-Za-z0-9._-]+/g, '_');
+      const filename = `${prefix}_${promptId.slice(0, 8)}.${outFmt}`;
+      const localFile = path.join(outDir, filename);
+      await fs.writeFile(localFile, audioBuf);
+
+      const artifact: ComfyExecutionArtifact = {
+        filename,
+        subfolder: '',
+        type: 'output',
+        storageLocation: 'local',
+        localPath: localFile,
+        openUrl: localFile,
+        sizeBytes: audioBuf.byteLength,
+        mimeType: outFmt === 'mp3' ? 'audio/mpeg' : 'audio/wav',
+        viewUrl: localFile,
+      };
+      options?.onProgress?.(100, 'VoxCPM2 48kHz 角色干声合成完成');
+      return {
+        promptId,
+        backendId: backend.id,
+        backendName: `${backend.name} · VoxCPM2`,
+        status: 'succeeded',
+        artifacts: [artifact],
+        primaryStorageLocation: 'local',
+        primaryOutputPath: localFile,
+        primaryOpenUrl: localFile,
+        primarySizeBytes: audioBuf.byteLength,
+        primaryViewUrl: localFile,
+      };
+    }
+  }
+
   const clientId = `ds-${crypto.randomUUID()}`;
   const submitRes = await undiciFetch(`${base}/prompt`, {
     method: 'POST',

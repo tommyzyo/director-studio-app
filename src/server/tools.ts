@@ -18,7 +18,11 @@ import {
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
-import { H3_COLD_START_CAPSULES, type H3ColdStartCapsule } from '../shared/h3-catalog.js';
+import {
+  H3_COLD_START_CAPSULES,
+  UNIFIED_CAPSULE_TEMPLATE_ID,
+  type H3ColdStartCapsule,
+} from '../shared/h3-catalog.js';
 import {
   backendRegistry,
   sanitizeBackendView,
@@ -546,8 +550,8 @@ async function fetchOverviewStructured() {
   return { conn, structured };
 }
 
-let activeColdStartTemplateId = 'tpl_h3_hybrid_selflift_2x';
-let activeColdStartProfile = 'ten_eros';
+let activeColdStartTemplateId = UNIFIED_CAPSULE_TEMPLATE_ID;
+let activeColdStartProfile = 'director_all_in_one';
 
 const KNOWN_CAPSULE_BY_TEMPLATE = new Map<string, H3ColdStartCapsule>(
   H3_COLD_START_CAPSULES.map((c) => [c.templateId, c]),
@@ -661,7 +665,7 @@ function buildColdStartCapsuleFromTemplate(tpl: Record<string, unknown>): H3Cold
     preloadProfile:
       typeof coldStart.preloadProfile === 'string'
         ? coldStart.preloadProfile
-        : known?.preloadProfile ?? 'ten_eros',
+        : known?.preloadProfile ?? 'director_all_in_one',
     customNodeClasses,
     models,
   };
@@ -676,7 +680,7 @@ function buildColdStartState(capsules: H3ColdStartCapsule[]) {
   return {
     activeTemplateId: activeColdStartTemplateId,
     activeProfile: active?.preloadProfile || activeColdStartProfile,
-    strategy: 'minimal_base_plus_per_workflow_capsule',
+    strategy: 'single_unified_production_capsule',
     capsules,
   };
 }
@@ -2397,7 +2401,7 @@ export function registerStudioTools(server: McpServer): void {
             case 'create_deployment': {
               const dep = await studioWorkspace.createDeployment({
                 name: args.name || 'Custom Endpoint',
-                modelId: args.modelId || 'workflow/hybrid-selflift-2x',
+                modelId: args.modelId || 'minimax-h3-obvpm/generate',
               });
               return okResult('Deployment created.', {
                 lastResult: { ok: true, deployment: dep },

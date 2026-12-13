@@ -1,6 +1,10 @@
 /**
  * Synthesizes and parameterizes ComfyUI API prompt graphs for Director Studio's
- * MiniMax-H3, OBVPM, RefPacks, FLUX, and post-processing models & templates.
+ * 4 Unified Cold-Start Production Pillars:
+ *  1. OBVPM v5 Multi-Shot Video (`sweetsmile_v2_9step_hq`) & 2× Detail-v1 True 2K (`upscale_detail_vae_2x_clean`)
+ *  2. MiniMax-H3-Image 4MP T2I & Multi-Ref Master Reframe Edit (`<Picture 1..6>`)
+ *  3. VoxCPM2 48kHz Voice Design, Controllable & Zero-Shot Ultimate Voice Cloning
+ *  4. ACE-Step 1.5 Turbo Film Score & Song Synthesis
  */
 
 import crypto from 'node:crypto';
@@ -39,7 +43,105 @@ export interface SynthesizedWorkflowResult {
   vramRequiredGb: number;
 }
 
-function parseAspectDimensions(aspect: unknown, megapixels = 4, isVideo = false): { width: number; height: number } {
+export interface ObvpmGeneratePresetSpec {
+  id: string;
+  unetName: string;
+  videoVaeName: string;
+  attentionBackend: string;
+  turboLoader: 'fulladaln' | 'standard' | 'none';
+  turboLoraName: string;
+  turboStrength: number;
+  steps: number;
+  samplerName: string;
+  scheduler: string;
+  manualSigmas?: string;
+  shiftVideo: number;
+  shiftAudio: number;
+  solAttnEnabled: boolean;
+  solAttnStartPercent: number;
+  solAttnEndPercent: number;
+  solAttnDenseBlocks: string;
+  solAttnTau: number;
+  solAttnMinTokens: number;
+  defaultCrf: number;
+  vramHeadroomGb: number;
+}
+
+export const OBVPM_GENERATE_PRESETS: Record<string, ObvpmGeneratePresetSpec> = {
+  sweetsmile_v2_9step_hq: {
+    id: 'sweetsmile_v2_9step_hq',
+    unetName: 'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors',
+    videoVaeName: 'minimax_h3_video_vae_fp16.safetensors',
+    attentionBackend: 'comfy kitchen attention',
+    turboLoader: 'fulladaln',
+    turboLoraName: 'minimax_h3_hybrid_b25_49-SweetsmileV2-bf16_backbone208.safetensors',
+    turboStrength: 0.9,
+    steps: 9,
+    samplerName: 'euler',
+    scheduler: 'simple',
+    manualSigmas: '1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.196721, 0.0',
+    shiftVideo: 12.0,
+    shiftAudio: 3.0,
+    solAttnEnabled: true,
+    solAttnStartPercent: 0.25,
+    solAttnEndPercent: 0.94,
+    solAttnDenseBlocks: '0,1,2,3,46,47,48,49',
+    solAttnTau: 1.3,
+    solAttnMinTokens: 12288,
+    defaultCrf: 12,
+    vramHeadroomGb: 2.0,
+  },
+  turbo_4step_fast: {
+    id: 'turbo_4step_fast',
+    unetName: 'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors',
+    videoVaeName: 'minimax_h3_video_vae_fp16.safetensors',
+    attentionBackend: 'pytorch attention',
+    turboLoader: 'standard',
+    turboLoraName: 'dmad_minimax_h3_4step_full_critic_comfyui.safetensors',
+    turboStrength: 1.0,
+    steps: 4,
+    samplerName: 'euler',
+    scheduler: 'simple',
+    shiftVideo: 12.0,
+    shiftAudio: 3.0,
+    solAttnEnabled: false,
+    solAttnStartPercent: 0.3,
+    solAttnEndPercent: 0.95,
+    solAttnDenseBlocks: '0,1,2,3',
+    solAttnTau: 1.5,
+    solAttnMinTokens: 12288,
+    defaultCrf: 12,
+    vramHeadroomGb: 2.0,
+  },
+  colab_direct_hq: {
+    id: 'colab_direct_hq',
+    unetName: 'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors',
+    videoVaeName: 'minimax_h3_video_vae_fp16.safetensors',
+    attentionBackend: 'comfy kitchen attention',
+    turboLoader: 'none',
+    turboLoraName: '',
+    turboStrength: 0.0,
+    steps: 14,
+    samplerName: 'res_multistep',
+    scheduler: 'simple',
+    shiftVideo: 12.0,
+    shiftAudio: 3.0,
+    solAttnEnabled: true,
+    solAttnStartPercent: 0.25,
+    solAttnEndPercent: 0.94,
+    solAttnDenseBlocks: '0,1,2,3,46,47,48,49',
+    solAttnTau: 1.3,
+    solAttnMinTokens: 12288,
+    defaultCrf: 12,
+    vramHeadroomGb: 2.0,
+  },
+};
+
+function parseAspectDimensions(
+  aspect: unknown,
+  megapixels = 4,
+  isVideo = false,
+): { width: number; height: number } {
   const s = String(aspect || '16:9');
   let rw = 16;
   let rh = 9;
@@ -67,17 +169,23 @@ function parseAspectDimensions(aspect: unknown, megapixels = 4, isVideo = false)
   }
 
   if (isVideo) {
-    // Align to 32px latent grid for MiniMax-H3 video generation
-    const targetPixels = Math.max(0.4, Math.min(4.0, Number(megapixels || 0.92))) * 1_000_000;
+    // Default OBVPM Stage 1 production grid: 1280×704 (0.90 MP, 32px aligned) for 16:9
+    if (rw === 16 && rh === 9 && Math.abs(Number(megapixels || 0.9) - 0.9) < 0.08) {
+      return { width: 1280, height: 704 };
+    }
+    const targetPixels = Math.max(0.4, Math.min(4.0, Number(megapixels || 0.9))) * 1_000_000;
     const scale = Math.sqrt(targetPixels / (rw * rh));
     const width = Math.max(320, Math.round((rw * scale) / 32) * 32);
     const height = Math.max(320, Math.round((rh * scale) / 32) * 32);
     return { width, height };
   }
 
+  // Default 4MP 16:9 master image canvas: 2560×1440 (32px aligned)
+  if (rw === 16 && rh === 9 && Math.abs(Number(megapixels || 4) - 4) < 0.15) {
+    return { width: 2560, height: 1440 };
+  }
   const targetPixels = Math.max(1.0, Math.min(34.0, Number(megapixels || 4.0))) * 1_000_000;
   const scale = Math.sqrt(targetPixels / (rw * rh));
-  // MiniMaxH3ImageConditioning enforces step=32 alignment for width and height.
   const width = Math.max(512, Math.round((rw * scale) / 32) * 32);
   const height = Math.max(512, Math.round((rh * scale) / 32) * 32);
   return { width, height };
@@ -119,6 +227,35 @@ export function normalizeRefPackSlots(raw?: Array<RefPackSlotInput | string>): R
     .filter((item): item is RefPackSlotInput => item !== null && item.enabled !== false);
 }
 
+function collectUniqueRefImages(params: Record<string, unknown>, maxCount = 6): string[] {
+  const seen = new Set<string>();
+  const push = (val: unknown) => {
+    if (seen.size >= maxCount) return;
+    const s = String(val ?? '').trim();
+    if (!s || s === '(none)') return;
+    seen.add(s);
+  };
+
+  if (Array.isArray(params.ref_images)) {
+    for (const item of params.ref_images) push(item);
+  } else if (Array.isArray(params.refImages)) {
+    for (const item of params.refImages) push(item);
+  } else if (typeof params.ref_images === 'string' && params.ref_images.trim()) {
+    for (const part of params.ref_images.split(/[\n,]+/)) push(part);
+  }
+
+  for (let i = 1; i <= maxCount; i += 1) {
+    push(params[`ref_image_${i}`]);
+    push(params[`image_${i}`]);
+    push(params[`image${i}`]);
+  }
+  push(params.referenceImage);
+  push(params.ref_image);
+  push(params.refImage);
+  push(params.image);
+  return Array.from(seen);
+}
+
 export function computeWorkflowDigest(workflow: Record<string, unknown>): string {
   const canonical = JSON.stringify(workflow, Object.keys(workflow).sort());
   return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
@@ -158,49 +295,99 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
   const catalogModel = H3_MODELS.find(
     (m) => m.id === opts.modelId || (opts.templateId && m.backingTemplateId === opts.templateId),
   );
-  const capsule = H3_COLD_START_CAPSULES.find(
-    (c) => c.templateId === (opts.templateId || catalogModel?.backingTemplateId),
-  );
+  const unifiedCapsule = H3_COLD_START_CAPSULES[0];
+
+  const effectiveId = opts.modelId || catalogModel?.id || opts.templateId || 'minimax-h3-obvpm/generate';
 
   const modality: 'image' | 'video' | 'audio' =
-    catalogModel?.category === 'image' || catalogModel?.category === 't2i'
+    catalogModel?.category === 'image' ||
+    catalogModel?.category === 't2i' ||
+    effectiveId.includes('image') ||
+    effectiveId.includes('krea') ||
+    effectiveId.includes('flux')
       ? 'image'
-      : catalogModel?.category === 'audio' || catalogModel?.category === 'tts'
+      : catalogModel?.category === 'audio' ||
+          catalogModel?.category === 'tts' ||
+          effectiveId.includes('voxcpm2') ||
+          effectiveId.includes('ace-step') ||
+          effectiveId.includes('acestep')
         ? 'audio'
         : 'video';
-
-  const unetModel =
-    capsule?.models.find((m) => m.role === 'unet')?.filename ||
-    (modality === 'image'
-      ? 'minimax_h3_image_pruned_int8_convrot.safetensors'
-      : 'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors');
-  const clipModel =
-    capsule?.models.find((m) => m.role === 'clip')?.filename ||
-    'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors';
-  const vaeModel =
-    capsule?.models.find((m) => m.role === 'vae')?.filename ||
-    (modality === 'image' ? 'minimax_h3_image_vae_fp16.safetensors' : 'minimax_h3_video_vae_fp16.safetensors');
 
   const promptText = String(
     params.prompt ?? params.instruction ?? params.text ?? 'Cinematic 35mm frame, crisp natural lighting.',
   );
-  const negativePrompt = String(params.negativePrompt ?? '');
-  const steps = Number(params.steps ?? (modality === 'image' ? 6 : 9));
-
-  const isFlux = opts.modelId?.startsWith('flux-') ?? false;
-  const isKrea2 =
-    (opts.modelId?.startsWith('krea') ?? false) ||
-    String(params.engine || '').toLowerCase() === 'krea2';
+  const negativePrompt = String(params.negativePrompt ?? params.negative_prompt ?? '');
   const slots = normalizeRefPackSlots(opts.refPacks);
 
   // ==========================================================================
-  // Branch A: OBVPM 3D Latent Joint Upscale (`minimax-h3-obvpm/upscale`)
+  // Pillar 1B: OBVPM Stage 2 2K Joint Master Upscale (`minimax-h3-obvpm/upscale`)
+  // Default: `upscale_detail_vae_2x_clean` (2× Detail-v1 PixelShuffle Direct 2K, 0 steps)
+  // Optional: `upscale_refine_10step` (3D Latent Upscaler V2 + 10-step res_multistep)
   // ==========================================================================
-  if (opts.modelId === 'minimax-h3-obvpm/upscale' || opts.templateId === 'tpl_minimax_h3_obvpm_upscale') {
-    const project = String(params.project ?? params.projectId ?? 'obvpm_main');
+  if (effectiveId === 'minimax-h3-obvpm/upscale' || opts.templateId === 'tpl_minimax_h3_obvpm_upscale') {
+    const project = String(params.project ?? params.projectId ?? params.base_folder ?? 'obvpm_main');
     const sequence = String(params.sequence ?? '');
-    const targetMp = Math.max(1.0, Math.min(4.2, Number(params.targetMp ?? params.megapixels ?? 2.1)));
-    const upscaleGraph: Record<string, Record<string, unknown>> = {
+    const upscalePreset = String(params.preset ?? 'upscale_detail_vae_2x_clean');
+    const crf = Math.max(0, Math.min(51, Math.round(Number(params.crf ?? 12))));
+    const filenamePrefix =
+      String(params.filename_prefix ?? params.filenamePrefix ?? 'upscale').replace(/[^A-Za-z0-9._-]/g, '_') ||
+      'upscale';
+
+    if (upscalePreset === 'upscale_detail_vae_2x_clean') {
+      const decodeWindowSec = Math.max(
+        1.0,
+        Math.min(15.0, Number(params.decode_window_seconds ?? params.windowSeconds ?? 4.0)),
+      );
+      const cleanUpscaleGraph: Record<string, Record<string, unknown>> = {
+        '3': {
+          class_type: 'VAELoader',
+          inputs: { vae_name: String(params.video_vae_name || 'MiniMax-H3-X2-Detail-v1.safetensors') },
+          _meta: { title: 'MiniMax H3 X2 Detail-v1 2× Video VAE' },
+        },
+        '4': {
+          class_type: 'VAELoader',
+          inputs: { vae_name: 'minimax_h3_audio_vae_fp32.safetensors' },
+          _meta: { title: 'H3 Audio VAE (FP32)' },
+        },
+        '20': {
+          class_type: 'H3JointLatent',
+          inputs: { sequence },
+          _meta: { title: 'Join Timeline .mctx Latents' },
+        },
+        '33': {
+          class_type: 'H3JointRender',
+          inputs: {
+            samples: ['20', 0],
+            vae: ['3', 0],
+            audio_vae: ['4', 0],
+            layout: ['20', 1],
+            source_audio: ['20', 0],
+            base_folder: project,
+            filename_prefix: filenamePrefix,
+            crf,
+            window_seconds: decodeWindowSec,
+          },
+          _meta: { title: 'H3 Joint 2× Detail VAE Direct 2K Render' },
+        },
+        '34': {
+          class_type: 'H3ResultPreview',
+          inputs: { path: ['33', 0] },
+          _meta: { title: 'OBVPM 2K Master Preview' },
+        },
+      };
+      return {
+        workflow: cleanUpscaleGraph,
+        digest: computeWorkflowDigest(cleanUpscaleGraph),
+        modality: 'video',
+        seedUsed: seed,
+        targetName: catalogModel?.name || 'OBVPM v5 2× Detail-v1 True 2K',
+        vramRequiredGb: 48,
+      };
+    }
+
+    const targetMp = Math.max(1.0, Math.min(8.0, Number(params.targetMp ?? params.upscale_to_megapixels ?? 3.7)));
+    const refineGraph: Record<string, Record<string, unknown>> = {
       '1': {
         class_type: 'UNETLoader',
         inputs: {
@@ -226,11 +413,15 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       },
       '8': {
         class_type: 'H3VramHeadroom',
-        inputs: { model: ['7', 0], enabled: true, headroom_gb: 2.0, count_guides: true },
+        inputs: { model: ['7', 0], enabled: true, headroom_gb: 3.0, count_guides: true },
       },
       '10': {
         class_type: 'H3ContextWindows',
-        inputs: { model: ['8', 0], window_seconds: 5.0, overlap_seconds: 1.25 },
+        inputs: {
+          model: ['8', 0],
+          window_seconds: Number(params.windowSeconds ?? 4.5),
+          overlap_seconds: Number(params.overlapSeconds ?? 0.75),
+        },
       },
       '20': {
         class_type: 'H3JointLatent',
@@ -280,15 +471,15 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       },
       '29': {
         class_type: 'KSamplerSelect',
-        inputs: { sampler_name: 'euler' },
+        inputs: { sampler_name: String(params.sampler_name ?? 'res_multistep') },
       },
       '30': {
         class_type: 'BasicScheduler',
         inputs: {
           model: ['10', 0],
-          scheduler: 'beta',
-          steps: Number(params.steps ?? 3),
-          denoise: Number(params.denoise ?? 0.2),
+          scheduler: String(params.scheduler ?? 'simple'),
+          steps: Number(params.steps ?? 10),
+          denoise: Number(params.denoise ?? params.refine_amount ?? 0.22),
         },
       },
       '31': {
@@ -315,9 +506,9 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
           source_audio: ['21', 1],
           layout: ['20', 1],
           base_folder: project,
-          filename_prefix: 'upscale',
-          crf: 14,
-          window_seconds: 5.0,
+          filename_prefix: filenamePrefix,
+          crf,
+          window_seconds: Number(params.decode_window_seconds ?? 4.0),
         },
       },
       '34': {
@@ -326,19 +517,37 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       },
     };
     return {
-      workflow: upscaleGraph,
-      digest: computeWorkflowDigest(upscaleGraph),
+      workflow: refineGraph,
+      digest: computeWorkflowDigest(refineGraph),
       modality: 'video',
       seedUsed: seed,
-      targetName: catalogModel?.name || 'OBVPM 2K Joint Upscale',
+      targetName: catalogModel?.name || 'OBVPM 2K Joint Refine Upscale',
       vramRequiredGb: 48,
     };
   }
 
   // ==========================================================================
-  // Branch B: Image Generation (MiniMax-H3-Image, Krea 2 Turbo, FLUX)
+  // Pillar 2: Image Generation & Multi-Ref Master Reframe Edit
+  // (`minimax-h3-image/t2i` & `minimax-h3-image/edit`)
   // ==========================================================================
   if (modality === 'image') {
+    const isFlux = effectiveId.startsWith('flux-');
+    const isKrea2 = effectiveId.startsWith('krea') || String(params.engine || '').toLowerCase() === 'krea2';
+    const isEdit =
+      effectiveId === 'minimax-h3-image/edit' ||
+      opts.templateId === 'tpl_minimax_h3_image_edit';
+    const refImages = collectUniqueRefImages(params, 6);
+    const steps = Math.max(1, Math.min(50, Math.round(Number(params.steps ?? 6))));
+    const mp = Math.max(1, Math.min(20, Number(params.megapixels ?? (isKrea2 ? 2.1 : 4.0))));
+
+    const { width, height } =
+      typeof params.width === 'number' && typeof params.height === 'number'
+        ? {
+            width: Math.max(512, Math.round(Number(params.width) / 32) * 32),
+            height: Math.max(512, Math.round(Number(params.height) / 32) * 32),
+          }
+        : parseAspectDimensions(params.aspect_ratio ?? params.target_aspect_ratio ?? '16:9', mp, false);
+
     const graph: Record<string, Record<string, unknown>> = {
       '1': {
         class_type: 'UNETLoader',
@@ -347,14 +556,16 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
             ? 'krea2_turbo_fp8_scaled.safetensors'
             : isFlux
               ? 'flux1-dev-fp8.safetensors'
-              : unetModel,
+              : 'minimax_h3_image_pruned_int8_convrot.safetensors',
           weight_dtype: 'default',
         },
       },
       '2': {
         class_type: 'CLIPLoader',
         inputs: {
-          clip_name: isKrea2 ? 'qwen3vl_4b_fp8_scaled.safetensors' : clipModel,
+          clip_name: isKrea2
+            ? 'qwen3vl_4b_fp8_scaled.safetensors'
+            : 'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors',
           type: isKrea2 ? 'krea2' : isFlux ? 'flux2' : 'minimax',
           device: 'default',
         },
@@ -362,7 +573,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       '3': {
         class_type: 'VAELoader',
         inputs: {
-          vae_name: isKrea2 ? 'qwen_image_vae.safetensors' : vaeModel,
+          vae_name: isKrea2 ? 'qwen_image_vae.safetensors' : 'minimax_h3_image_vae_fp16.safetensors',
         },
       },
     };
@@ -388,17 +599,6 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       clipRef = [nid, 1];
     }
 
-    const mp = Number(
-      params.megapixels ?? (opts.modelId === 'p-h3-image/8k' ? 33.2 : isKrea2 ? 2.1 : 4.0),
-    );
-    const { width, height } =
-      typeof params.width === 'number' && typeof params.height === 'number'
-        ? {
-            width: Math.max(512, Math.round(Number(params.width) / 32) * 32),
-            height: Math.max(512, Math.round(Number(params.height) / 32) * 32),
-          }
-        : parseAspectDimensions(params.aspect_ratio ?? params.target_aspect_ratio ?? '16:9', mp, false);
-
     if (!isFlux && !isKrea2) {
       const condInputs: Record<string, unknown> = {
         clip: clipRef,
@@ -407,14 +607,43 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
         width,
         height,
       };
-      if (typeof params.referenceImage === 'string' && params.referenceImage.trim()) {
-        const loadId = String(nextNodeId++);
+
+      // Wire <Picture 1..6> multi-reference images (4MP scale + 32px multiple alignment for Edit / Master Reframe)
+      refImages.forEach((imgName, idx) => {
+        const slotNum = idx + 1;
+        const loadId = `ref_load_${slotNum}`;
         graph[loadId] = {
           class_type: 'LoadImage',
-          inputs: { image: params.referenceImage.trim() },
+          inputs: { image: imgName },
+          _meta: { title: `Load Image (<Picture ${slotNum}>)` },
         };
-        condInputs.image_1 = [loadId, 0];
-      }
+        if (isEdit) {
+          const scaleId = `ref_scale_${slotNum}`;
+          const alignId = `ref_align_${slotNum}`;
+          graph[scaleId] = {
+            class_type: 'ResizeImageMaskNode',
+            inputs: {
+              input: [loadId, 0],
+              resize_type: 'scale total pixels',
+              'resize_type.megapixels': mp,
+              scale_method: 'area',
+            },
+          };
+          graph[alignId] = {
+            class_type: 'ResizeImageMaskNode',
+            inputs: {
+              input: [scaleId, 0],
+              resize_type: 'scale to multiple',
+              'resize_type.multiple': 32,
+              scale_method: 'area',
+            },
+          };
+          condInputs[`images.image_${slotNum}`] = [alignId, 0];
+        } else {
+          condInputs[`images.image_${slotNum}`] = [loadId, 0];
+        }
+      });
+
       graph['5'] = {
         class_type: 'MiniMaxH3ImageConditioning',
         inputs: condInputs,
@@ -452,7 +681,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
           negative: ['5', 0],
           latent_image: ['6', 0],
           seed,
-          steps: Number(params.steps ?? (isKrea2 ? 6 : steps)),
+          steps,
           cfg: Number(params.cfg ?? 1.0),
           sampler_name: String(params.sampler ?? 'euler'),
           scheduler: String(params.scheduler ?? 'simple'),
@@ -468,71 +697,190 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       digest: computeWorkflowDigest(graph),
       modality: 'image',
       seedUsed: seed,
-      targetName: catalogModel?.name || capsule?.templateName || opts.modelId || 'Image Workflow',
+      targetName: catalogModel?.name || unifiedCapsule?.templateName || opts.modelId || 'Image Workflow',
       vramRequiredGb: catalogModel?.vramRequiredGb ?? 22,
     };
   }
 
   // ==========================================================================
-  // Branch C: Audio Generation
+  // Pillar 3: VoxCPM2 48kHz Voice Design & Zero-Shot Cloning (`voxcpm2/ultimate-clone`)
   // ==========================================================================
-  if (modality === 'audio') {
-    const audioGraph: Record<string, Record<string, unknown>> = {
-      '1': { class_type: 'UNETLoader', inputs: { unet_name: unetModel, weight_dtype: 'default' } },
-      '2': { class_type: 'CLIPLoader', inputs: { clip_name: clipModel, type: 'minimax', device: 'default' } },
-      '4': { class_type: 'CLIPTextEncode', inputs: { text: promptText, clip: ['2', 0] } },
-      '6': {
-        class_type: 'MiniMaxH3AudioSynthesize',
+  if (
+    effectiveId === 'voxcpm2/ultimate-clone' ||
+    opts.templateId === 'tpl_voxcpm2_tts' ||
+    effectiveId.includes('voxcpm2')
+  ) {
+    const text = String(params.text ?? params.prompt ?? '我周铁生打过武昌城，不是租界里拿钱买命的混混。').trim();
+    const rawMode = String(params.clone_mode ?? params.cloneMode ?? 'voice_design').trim().toLowerCase();
+    const cloneMode =
+      rawMode === 'ultimate' || rawMode === 'controllable' || rawMode === 'voice_design'
+        ? rawMode
+        : 'voice_design';
+    const refAudio = String(params.ref_audio ?? params.ref_audio_path ?? params.audio ?? '').trim();
+    const promptTextArg = String(params.prompt_text ?? params.promptText ?? '').trim();
+    const controlInstruction = String(
+      params.control_instruction ?? params.controlInstruction ?? '',
+    ).trim();
+    const cfgValue = Math.max(0.5, Math.min(6.0, Number(params.cfg_value ?? 2.2)));
+    const inferenceTimesteps = Math.max(4, Math.min(50, Math.round(Number(params.inference_timesteps ?? 20))));
+    const denoise = params.denoise === true;
+    const normalize = params.normalize !== false;
+    const outputFormat =
+      String(params.output_format ?? 'wav').trim().toLowerCase() === 'mp3' ? 'mp3' : 'wav';
+
+    const voxGraph: Record<string, Record<string, unknown>> = {
+      '1': {
+        class_type: 'VoxCPM2UltimateClone',
         inputs: {
-          model: ['1', 0],
-          positive: ['4', 0],
-          text: String(params.text ?? promptText),
-          duration_seconds: Number(params.durationSeconds ?? 10),
+          text,
+          ref_audio: refAudio,
+          prompt_text: promptTextArg,
+          clone_mode: cloneMode,
+          control_instruction: controlInstruction,
+          cfg_value: cfgValue,
+          inference_timesteps: inferenceTimesteps,
+          denoise,
+          normalize,
+          output_format: outputFormat,
+          filename_prefix: prefix,
           seed,
         },
+        _meta: { title: 'VoxCPM2 48kHz Voice Design & Ultimate Clone' },
       },
-      '7': { class_type: 'SaveAudio', inputs: { audio: ['6', 0], filename_prefix: prefix } },
     };
     return {
-      workflow: audioGraph,
-      digest: computeWorkflowDigest(audioGraph),
+      workflow: voxGraph,
+      digest: computeWorkflowDigest(voxGraph),
       modality: 'audio',
       seedUsed: seed,
-      targetName: catalogModel?.name || opts.modelId || 'Audio Workflow',
-      vramRequiredGb: catalogModel?.vramRequiredGb ?? 12,
+      targetName: catalogModel?.name || 'VoxCPM2 角色配音与声线克隆',
+      vramRequiredGb: catalogModel?.vramRequiredGb ?? 8,
     };
   }
 
   // ==========================================================================
-  // Branch D: Joint Audio+Video & OBVPM Multi-Shot (.mctx / .cond) Generation
+  // Pillar 4: ACE-Step 1.5 Turbo Film Score & Song (`ace-step/1.5-turbo`)
+  // ==========================================================================
+  if (modality === 'audio') {
+    const duration = Math.max(5, Math.min(180, Number(params.duration ?? params.durationSeconds ?? 30)));
+    const bpm = Math.max(40, Math.min(220, Math.round(Number(params.bpm ?? 84))));
+    const aceSteps = Math.max(4, Math.min(24, Math.round(Number(params.steps ?? 8))));
+    const tags = String(
+      params.tags ??
+        params.prompt ??
+        '1913 noir chamber thriller score, solo cello, muted upright piano, tense ticking strings, rainy Shanghai night',
+    );
+    const lyrics = String(params.lyrics ?? '[instrumental]');
+    const language = String(params.language ?? 'zh');
+    const keyscale = String(params.keyscale ?? 'D minor');
+
+    const aceGraph: Record<string, Record<string, unknown>> = {
+      '1': {
+        class_type: 'CheckpointLoaderSimple',
+        inputs: { ckpt_name: 'ace_step_1.5_turbo_aio.safetensors' },
+        _meta: { title: 'Load ACE-Step 1.5 Turbo AIO' },
+      },
+      '2': {
+        class_type: 'TextEncodeAceStepAudio1.5',
+        inputs: {
+          clip: ['1', 1],
+          tags,
+          lyrics,
+          seed,
+          bpm,
+          duration,
+          timesignature: '4',
+          language,
+          keyscale,
+          generate_audio_codes: false,
+          cfg_scale: Number(params.cfg_scale ?? 2.0),
+          temperature: Number(params.temperature ?? 0.85),
+          top_p: 0.9,
+          top_k: 0,
+          min_p: 0.0,
+        },
+        _meta: { title: 'Encode ACE-Step 1.5 Music Prompt' },
+      },
+      '3': {
+        class_type: 'ConditioningZeroOut',
+        inputs: { conditioning: ['2', 0] },
+      },
+      '4': {
+        class_type: 'EmptyAceStep1.5LatentAudio',
+        inputs: { seconds: duration, batch_size: 1 },
+      },
+      '5': {
+        class_type: 'KSampler',
+        inputs: {
+          seed,
+          steps: aceSteps,
+          cfg: 1.0,
+          sampler_name: 'euler',
+          scheduler: 'simple',
+          denoise: 1.0,
+          model: ['1', 0],
+          positive: ['2', 0],
+          negative: ['3', 0],
+          latent_image: ['4', 0],
+        },
+      },
+      '6': {
+        class_type: 'VAEDecodeAudio',
+        inputs: { samples: ['5', 0], vae: ['1', 2] },
+      },
+      '7': {
+        class_type: 'SaveAudioMP3',
+        inputs: { filename_prefix: prefix, quality: 'V0', audio: ['6', 0] },
+      },
+    };
+    return {
+      workflow: aceGraph,
+      digest: computeWorkflowDigest(aceGraph),
+      modality: 'audio',
+      seedUsed: seed,
+      targetName: catalogModel?.name || 'ACE-Step 1.5 Turbo 影视原创配乐',
+      vramRequiredGb: catalogModel?.vramRequiredGb ?? 10,
+    };
+  }
+
+  // ==========================================================================
+  // Pillar 1A: OBVPM v5 Multi-Shot Video Generation (`minimax-h3-obvpm/generate`)
+  // Default Preset: `sweetsmile_v2_9step_hq` (SweetsmileV2 FullAdaLN 0.90 +
+  // 9-step ManualSigmas + Sol-Attn 0.25..0.94 τ=1.3 + RefPacks + .mctx/.cond)
   // ==========================================================================
   const isObvpm =
-    opts.modelId === 'minimax-h3-obvpm/generate' ||
+    effectiveId === 'minimax-h3-obvpm/generate' ||
     opts.templateId === 'tpl_minimax_h3_obvpm_generate' ||
-    typeof params.mode === 'string';
-  const durationSec = Number(params.durationSeconds ?? params.durationSec ?? 5.0);
+    typeof params.mode === 'string' ||
+    typeof params.project === 'string';
+
+  const presetKey = String(params.preset ?? 'sweetsmile_v2_9step_hq');
+  const obvpmPreset = OBVPM_GENERATE_PRESETS[presetKey] ?? OBVPM_GENERATE_PRESETS.sweetsmile_v2_9step_hq;
+
+  const durationSec = Number(params.durationSeconds ?? params.duration_seconds ?? params.durationSec ?? 5.88);
   const frames = snapFramesToH3Grid(durationSec, 24);
-  const is2k =
-    !isObvpm &&
-    (opts.modelId?.includes('2k') ||
-      opts.modelId?.includes('2x') ||
-      params.preset === 'upscale_detail_vae_2x_clean');
   const { width, height } =
     typeof params.width === 'number' && typeof params.height === 'number'
       ? {
           width: Math.max(320, Math.round(Number(params.width) / 32) * 32),
           height: Math.max(320, Math.round(Number(params.height) / 32) * 32),
         }
-      : parseAspectDimensions(params.aspect ?? '16:9', 0.52, true);
+      : parseAspectDimensions(params.aspect ?? '16:9', 0.9, true);
 
-  const videoUnet = opts.modelId?.includes('10eros')
-    ? '10Eros_Max_h3_8stepTURBO_beta7.safetensors'
-    : 'minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors';
+  const solAttnEnabled = Boolean(params.sol_attn_enabled ?? obvpmPreset.solAttnEnabled);
+  const attentionBackend = String(
+    params.attention ??
+      (solAttnEnabled ? obvpmPreset.attentionBackend : 'pytorch attention'),
+  );
+  const crf = Math.max(0, Math.min(51, Math.round(Number(params.crf ?? obvpmPreset.defaultCrf))));
 
   const vGraph: Record<string, Record<string, unknown>> = {
     '1': {
       class_type: 'UNETLoader',
-      inputs: { unet_name: videoUnet, weight_dtype: 'default' },
+      inputs: {
+        unet_name: String(params.unet_name || obvpmPreset.unetName),
+        weight_dtype: 'default',
+      },
     },
     '2': {
       class_type: 'CLIPLoader',
@@ -545,7 +893,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     '3': {
       class_type: 'VAELoader',
       inputs: {
-        vae_name: is2k ? 'MiniMax-H3-X2-Detail-v1.safetensors' : 'minimax_h3_video_vae_fp16.safetensors',
+        vae_name: String(params.video_vae_name || obvpmPreset.videoVaeName),
       },
     },
     '4': {
@@ -554,25 +902,42 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     },
     '5': {
       class_type: 'ModelAttentionBackend',
-      inputs: { model: ['1', 0], attention: 'pytorch attention' },
+      inputs: { model: ['1', 0], attention: attentionBackend },
     },
   };
 
   let vModelRef: [string, number] = ['5', 0];
-  let vClipRef: [string, number] = ['2', 0];
+  const vClipRef: [string, number] = ['2', 0];
   let nextId = 40;
 
-  // Apply 4-step DMAD Distill Turbo LoRA by default (sealed in Director_Colab_CUDA capsule)
-  const useDefaultTurbo = params.disableTurboLora !== true && !videoUnet.includes('8stepTURBO');
-  if (useDefaultTurbo) {
-    vGraph['6'] = {
-      class_type: 'LoraLoaderModelOnly',
-      inputs: {
-        model: vModelRef,
-        lora_name: 'dmad_minimax_h3_4step_full_critic_comfyui.safetensors',
-        strength_model: 1.0,
-      },
-    };
+  const turboStrength =
+    params.disableTurboLora === true
+      ? 0
+      : Number(params.turbo_strength ?? obvpmPreset.turboStrength);
+  const turboLoraName = String(params.turbo_lora ?? obvpmPreset.turboLoraName).trim();
+
+  if (turboStrength > 0 && turboLoraName) {
+    if (obvpmPreset.turboLoader === 'fulladaln' && !params.turbo_lora) {
+      vGraph['6'] = {
+        class_type: 'H3GWFullAdaLNTurboLoRA',
+        inputs: {
+          model: vModelRef,
+          lora_name: turboLoraName,
+          strength: turboStrength,
+          low_vram: false,
+        },
+        _meta: { title: 'SweetsmileV2 Full-AdaLN Turbo LoRA (0.90)' },
+      };
+    } else {
+      vGraph['6'] = {
+        class_type: 'LoraLoaderModelOnly',
+        inputs: {
+          model: vModelRef,
+          lora_name: turboLoraName,
+          strength_model: turboStrength,
+        },
+      };
+    }
     vModelRef = ['6', 0];
   }
 
@@ -592,20 +957,49 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
 
   vGraph['7'] = {
     class_type: 'MiniMaxH3SigmaShift',
-    inputs: { model: vModelRef, shift_video: 12.0, shift_audio: 3.0 },
+    inputs: {
+      model: vModelRef,
+      shift_video: Number(params.shift_video ?? obvpmPreset.shiftVideo),
+      shift_audio: Number(params.shift_audio ?? obvpmPreset.shiftAudio),
+    },
   };
+  vModelRef = ['7', 0];
+
+  if (solAttnEnabled) {
+    vGraph['7_sol_attn'] = {
+      class_type: 'BlockSparseAttention',
+      inputs: {
+        model: vModelRef,
+        selection: 'sol-attn',
+        'selection.tau': Number(params.sol_attn_tau ?? obvpmPreset.solAttnTau),
+        start_percent: Number(params.sol_attn_start_percent ?? obvpmPreset.solAttnStartPercent),
+        end_percent: Number(params.sol_attn_end_percent ?? obvpmPreset.solAttnEndPercent),
+        dense_blocks: String(params.sol_attn_dense_blocks ?? obvpmPreset.solAttnDenseBlocks),
+        min_tokens: Number(params.sol_attn_min_tokens ?? obvpmPreset.solAttnMinTokens),
+        extra_tokens: 256,
+        sink_conditioning: 'exact_kv_and_rows',
+        verbose: true,
+      },
+      _meta: { title: 'Sol-Attn Sparse Attention (Head/Tail Block Protection)' },
+    };
+    vModelRef = ['7_sol_attn', 0];
+  }
+
+  const headroomGb = Number(params.vram_headroom_gb ?? obvpmPreset.vramHeadroomGb);
   vGraph['8'] = {
     class_type: 'H3VramHeadroom',
-    inputs: { model: ['7', 0], enabled: true, headroom_gb: 2.0, count_guides: true },
+    inputs: { model: vModelRef, enabled: headroomGb > 0, headroom_gb: headroomGb, count_guides: true },
   };
   vModelRef = ['8', 0];
 
-  const effectiveSteps = Number(params.steps ?? (useDefaultTurbo ? 4 : 8));
+  const effectiveSteps = Math.max(1, Math.min(50, Math.round(Number(params.steps ?? obvpmPreset.steps))));
   let lengthInput: number | [string, number] = frames;
+  const project = String(params.project ?? params.projectId ?? params.base_folder ?? 'obvpm_main');
 
   if (isObvpm) {
-    const project = String(params.project ?? params.projectId ?? 'obvpm_main');
-    const pinState = typeof params.pinState === 'string' ? params.pinState : '';
+    const rawPin = params.pinState ?? params.pin_state;
+    const pinState =
+      rawPin && typeof rawPin === 'object' ? JSON.stringify(rawPin) : String(rawPin ?? '');
     const sequence = typeof params.sequence === 'string' ? params.sequence : '';
     vGraph['10'] = {
       class_type: 'H3Timeline',
@@ -614,7 +1008,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
         base_folder: project,
         preview_filename: 'obvpm_h3_preview',
         export_filename_prefix: 'full',
-        crf: 14,
+        crf,
         auto_add: false,
         pin_state: pinState,
         restore_groups: '[restore]',
@@ -666,47 +1060,70 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
       refsOut = [addRpId, 0];
     }
 
-    vGraph['11'] = {
+    vGraph['refpack_to_h3'] = {
       class_type: 'BExplainsRefPackToH3',
       inputs: {
         model: vModelRef,
         clip: vClipRef,
+        vae: ['3', 0],
         references: refsOut!,
         prompt: promptText,
         negative_prompt: negativePrompt,
         width,
         height,
         length: lengthInput,
-        auto_outfit: false,
-        allow_raw_prompt: promptText.includes('integrated_multimodal_description:'),
-        vae: ['3', 0],
+        auto_outfit: Boolean(params.auto_outfit ?? false),
+        allow_raw_prompt: params.allow_raw_prompt !== false,
+        log_performance: true,
+        compress_motion: Boolean(params.compress_motion),
+        generation_mode: 'Video',
       },
     };
-    vModelRef = ['11', 0];
-    condRef = ['11', 1];
-    latentRef = ['11', 3];
+    vModelRef = ['refpack_to_h3', 0];
+    condRef = ['refpack_to_h3', 1];
+    latentRef = ['refpack_to_h3', 3];
   } else {
+    const ref2vInputs: Record<string, unknown> = {
+      clip: vClipRef,
+      vae: ['3', 0],
+      audio_vae: ['4', 0],
+      prompt: promptText,
+      width,
+      height,
+      length: lengthInput,
+      ref_image_size: params.ref_image_size === 'max' ? 'max' : 'match',
+    };
+    const rawRefImgs = collectUniqueRefImages(params, 6);
+    rawRefImgs.forEach((imgPath, idx) => {
+      const loadRefId = `load_ref_${idx}`;
+      vGraph[loadRefId] = {
+        class_type: 'LoadImage',
+        inputs: { image: imgPath },
+      };
+      ref2vInputs[`ref_images.ref_image_${idx}`] = [loadRefId, 0];
+    });
+    const refAudio = String(params.ref_audio_1 ?? params.audio ?? '').trim();
+    if (refAudio && refAudio !== '(none)') {
+      vGraph['load_audio_0'] = {
+        class_type: 'LoadAudio',
+        inputs: { audio: refAudio },
+      };
+      ref2vInputs['ref_audios.ref_audio_0'] = ['load_audio_0', 0];
+    }
     vGraph['11'] = {
       class_type: 'MiniMaxH3ReferenceToVideo',
-      inputs: {
-        clip: vClipRef,
-        vae: ['3', 0],
-        audio_vae: ['4', 0],
-        prompt: promptText,
-        width,
-        height,
-        length: lengthInput,
-        ref_image_size: 'match',
-      },
+      inputs: ref2vInputs,
     };
     condRef = ['11', 0];
     latentRef = ['11', 1];
   }
 
-  if (typeof params.firstFrame === 'string' && params.firstFrame.trim() && params.firstFrame !== '(none)') {
+  const firstFrame = String(params.firstFrame ?? params.first_frame ?? '').trim();
+  const lastFrame = String(params.lastFrame ?? params.last_frame ?? '').trim();
+  if (firstFrame && firstFrame !== '(none)') {
     const ffLoadId = String(nextId++);
     const ffGuideId = String(nextId++);
-    vGraph[ffLoadId] = { class_type: 'LoadImage', inputs: { image: params.firstFrame.trim() } };
+    vGraph[ffLoadId] = { class_type: 'LoadImage', inputs: { image: firstFrame } };
     vGraph[ffGuideId] = {
       class_type: 'MiniMaxH3AddGuide',
       inputs: {
@@ -719,10 +1136,10 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     };
     condRef = [ffGuideId, 0];
   }
-  if (typeof params.lastFrame === 'string' && params.lastFrame.trim() && params.lastFrame !== '(none)') {
+  if (lastFrame && lastFrame !== '(none)') {
     const lfLoadId = String(nextId++);
     const lfGuideId = String(nextId++);
-    vGraph[lfLoadId] = { class_type: 'LoadImage', inputs: { image: params.lastFrame.trim() } };
+    vGraph[lfLoadId] = { class_type: 'LoadImage', inputs: { image: lastFrame } };
     vGraph[lfGuideId] = {
       class_type: 'MiniMaxH3AddGuide',
       inputs: {
@@ -761,17 +1178,30 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
   vGraph['14'] = { class_type: 'BasicGuider', inputs: { model: vModelRef, conditioning: sampleCondRef } };
   vGraph['15'] = {
     class_type: 'KSamplerSelect',
-    inputs: { sampler_name: String(params.sampler ?? 'euler') },
+    inputs: { sampler_name: String(params.sampler_name ?? params.sampler ?? obvpmPreset.samplerName) },
   };
-  vGraph['16'] = {
-    class_type: 'BasicScheduler',
-    inputs: {
-      model: vModelRef,
-      scheduler: String(params.scheduler ?? 'simple'),
-      steps: effectiveSteps,
-      denoise: Number(params.denoise ?? 1.0),
-    },
-  };
+
+  const manualSigmas = String(
+    params.manual_sigmas ?? (params.steps === undefined ? (obvpmPreset.manualSigmas ?? '') : ''),
+  ).trim();
+  if (manualSigmas) {
+    vGraph['16'] = {
+      class_type: 'ManualSigmas',
+      inputs: { sigmas: manualSigmas },
+      _meta: { title: 'SweetsmileV2 9-Step Few-Step ManualSigmas' },
+    };
+  } else {
+    vGraph['16'] = {
+      class_type: 'BasicScheduler',
+      inputs: {
+        model: vModelRef,
+        scheduler: String(params.scheduler ?? obvpmPreset.scheduler),
+        steps: effectiveSteps,
+        denoise: Number(params.denoise ?? 1.0),
+      },
+    };
+  }
+
   vGraph['17'] = {
     class_type: 'SamplerCustomAdvanced',
     inputs: {
@@ -786,33 +1216,18 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     class_type: 'LTXVSeparateAVLatent',
     inputs: { av_latent: ['17', 0] },
   };
-  vGraph['19'] = is2k
-    ? {
-        class_type: 'MiniMaxH3VAEDecodeFast',
-        inputs: {
-          samples: ['18', 0],
-          vae: ['3', 0],
-          tiling: true,
-          tile_size: 256,
-          tile_overlap: 64,
-          output_device: 'cpu',
-          temporal_tiling: false,
-          temporal_tile_frames: 85,
-          temporal_context_frames: 39,
-          seam_warning_threshold: 0.02,
-        },
-      }
-    : {
-        class_type: 'VAEDecode',
-        inputs: { samples: ['18', 0], vae: ['3', 0] },
-      };
+  vGraph['19'] = {
+    class_type: 'VAEDecode',
+    inputs: { samples: ['18', 0], vae: ['3', 0] },
+  };
   vGraph['20'] = {
     class_type: 'VAEDecodeAudio',
     inputs: { samples: ['18', 1], vae: ['4', 0] },
   };
 
   if (isObvpm) {
-    const project = String(params.project ?? params.projectId ?? 'obvpm_main');
+    const clipPrefix =
+      String(params.filename_prefix ?? 'clip').replace(/[^A-Za-z0-9._-]/g, '_') || 'clip';
     vGraph['21'] = {
       class_type: 'H3TrimAndSaveVideoWithMCtx',
       inputs: {
@@ -822,10 +1237,24 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
         pins: ['12', 2],
         conditioning: ['12', 0],
         base_folder: project,
-        filename_prefix: 'clip',
-        crf: 14,
-        save_conditioning: true,
-        metadata: '{}',
+        filename_prefix: clipPrefix,
+        crf,
+        save_conditioning: params.save_conditioning !== false,
+        metadata: JSON.stringify({
+          studioSettings: {
+            prompt: promptText,
+            baseFolder: project,
+            width,
+            height,
+            durationSeconds: durationSec,
+            preset: obvpmPreset.id,
+            firstFrame: firstFrame && firstFrame !== '(none)' ? firstFrame : '',
+            lastFrame: lastFrame && lastFrame !== '(none)' ? lastFrame : '',
+            ...(slots.length > 0 ? { refPacks: slots } : {}),
+            ...(opts.sceneFilename ? { sceneFilename: opts.sceneFilename } : {}),
+            seed,
+          },
+        }),
       },
     };
     vGraph['22'] = {
@@ -853,7 +1282,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     digest: computeWorkflowDigest(vGraph),
     modality: 'video',
     seedUsed: seed,
-    targetName: catalogModel?.name || capsule?.templateName || opts.modelId || opts.templateId || 'Workflow',
+    targetName: catalogModel?.name || unifiedCapsule?.templateName || opts.modelId || 'OBVPM v5 Video Workflow',
     vramRequiredGb: catalogModel?.vramRequiredGb ?? 48,
   };
 }
