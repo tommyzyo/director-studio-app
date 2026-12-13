@@ -704,6 +704,13 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
     }
 
     if (!isFlux && !isKrea2) {
+      const enablePe =
+        typeof params.enable_pe === 'boolean'
+          ? params.enable_pe
+          : typeof params.enablePe === 'boolean'
+            ? params.enablePe
+            : true;
+
       const condInputs: Record<string, unknown> = {
         clip: clipRef,
         vae: ['3', 0],
@@ -712,7 +719,9 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
         height,
       };
 
-      // Wire <Picture 1..6> multi-reference images (4MP scale + 32px multiple alignment for Edit / Master Reframe)
+      const peTextGenImages: Record<string, unknown> = {};
+
+      // Wire <Picture 1..6> multi-reference images (scale to target MP + 32px multiple alignment for Edit / Master Reframe)
       refImages.forEach((imgName, idx) => {
         const slotNum = idx + 1;
         const loadId = `ref_load_${slotNum}`;
@@ -743,14 +752,85 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
             },
           };
           condInputs[`images.image_${slotNum}`] = [alignId, 0];
+          peTextGenImages[`images.image${slotNum}`] = [alignId, 0];
         } else {
           condInputs[`images.image_${slotNum}`] = [loadId, 0];
+          peTextGenImages[`images.image${slotNum}`] = [loadId, 0];
         }
       });
+
+      if (enablePe) {
+        const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+        const g = gcd(width, height);
+        const ratioStr = `${width / g}:${height / g}`;
+        const peSysPrompt =
+          'Reason in the thinking section first. The visible final content must be exactly one JSON object with exactly two keys: expanded_caption and aspect_ratio. Every ASCII double quotation mark used as caption content inside expanded_caption must be serialized as the JSON escape sequence \\". Do not output text outside that object.';
+        const peUserPrompt = isEdit && refImages.length > 0
+          ? [
+              'You are an expert visual director enhancing an image-editing / Master-Reframe instruction into a rich, reference-grounded description of the target image.',
+              'Input images are labeled sequentially starting from <Picture 1>. Assign <Subject N> naturally to each retained or transferred entity, prop, environment, or artistic medium/style from <Picture 1..N> ("The ... in <Picture 1> is <Subject 1>."), then state "The target image..." with explicit preservation/change relationships for each <Subject N>, followed by rich, concrete visual details of the reframed camera angle, lighting, brushstrokes/textures, scale, and changed actions.',
+              'Strictly preserve every explicitly requested artistic medium, brushstroke/electronic-art aesthetic, and anatomical/text exclusion rule. Write expanded_caption as one continuous English paragraph with no line breaks.',
+              `Return ONLY valid JSON: {"expanded_caption":"...","aspect_ratio":"${ratioStr}"}`,
+              `User Aspect Ratio Selection: ${ratioStr}`,
+              `User Editing Instruction: ${JSON.stringify(promptText)}`,
+              'output_text:',
+            ].join('\n')
+          : [
+              'You are an expert visual art director and cinematographer expanding a text-to-image brief into an inspectable, richly detailed English visual specification.',
+              'Preserve every hard requirement from the input—especially any hybrid fine-art / impasto / sumi-ink / electronic CRT phosphor repaint style, scale cues, camera angle, lighting direction, prop anatomy, and zero-text rules—and enrich materials, surface marks, spatial depth, and atmospheric physics without diluting the artistic medium into generic smooth CGI.',
+              'Write expanded_caption as one continuous English paragraph with no line breaks.',
+              `Return ONLY valid JSON: {"expanded_caption":"...","aspect_ratio":"${ratioStr}"}`,
+              `Requested Aspect Ratio: ${ratioStr}`,
+              `input_text: ${promptText}`,
+              'output_text:',
+            ].join('\n');
+
+        graph['pe_clip'] = {
+          class_type: 'CLIPLoader',
+          inputs: {
+            clip_name: 'qwen3.5_9b_w4a8_gptq.safetensors',
+            type: 'minimax',
+            device: 'default',
+          },
+          _meta: { title: 'Load PE CLIP (Qwen3.5-9B)' },
+        };
+        graph['pe_gen'] = {
+          class_type: 'TextGenerateV2',
+          inputs: {
+            clip: ['pe_clip', 0],
+            ...peTextGenImages,
+            system_prompt: peSysPrompt,
+            prompt: peUserPrompt,
+            max_length: 8192,
+            sampling_mode: 'on',
+            'sampling_mode.temperature': 1.0,
+            'sampling_mode.top_k': 20,
+            'sampling_mode.top_p': 0.95,
+            'sampling_mode.min_p': 0.0,
+            'sampling_mode.repetition_penalty': 1.0,
+            'sampling_mode.presence_penalty': 0.0,
+            'sampling_mode.seed': seed,
+            thinking: true,
+            use_default_template: true,
+            mtp: 'auto',
+          },
+          _meta: { title: 'Multimodal Prompt Enhancer (Qwen3.5-9B)' },
+        };
+        graph['pe_extract'] = {
+          class_type: 'JsonExtractString',
+          inputs: {
+            json_string: ['pe_gen', 0],
+            key: 'expanded_caption',
+          },
+          _meta: { title: 'Extract expanded_caption' },
+        };
+        condInputs.prompt = ['pe_extract', 0];
+      }
 
       graph['5'] = {
         class_type: 'MiniMaxH3ImageConditioning',
         inputs: condInputs,
+        _meta: { raw_prompt_fallback: promptText },
       };
       graph['6'] = {
         class_type: 'ConditioningZeroOut',
@@ -1177,7 +1257,7 @@ export function synthesizeWorkflowGraph(opts: SynthesizeWorkflowOptions): Synthe
         height,
         length: lengthInput,
         auto_outfit: Boolean(params.auto_outfit ?? false),
-        allow_raw_prompt: params.allow_raw_prompt !== false,
+        allow_raw_prompt: Boolean(params.allow_raw_prompt ?? false),
         log_performance: true,
         compress_motion: Boolean(params.compress_motion),
         generation_mode: 'Video',

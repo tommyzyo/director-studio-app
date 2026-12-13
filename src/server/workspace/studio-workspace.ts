@@ -1742,20 +1742,21 @@ export class StudioWorkspace {
       .join('\n');
 
     let pinState = '';
+    const pinWin = String((input as Record<string, unknown>).pinWindow || '22');
     if (relation === 'extend' && existingShots.length > 0) {
       const srcIdx =
         typeof input.fromClipIndex === 'number' && existingShots[input.fromClipIndex]
           ? input.fromClipIndex
           : existingShots.length - 1;
       const srcClip = existingShots[srcIdx].comfyRelPath || `${proj.id}/${existingShots[srcIdx].title}`;
-      pinState = JSON.stringify({ role: 'extend', source: srcClip, window: '39' });
+      pinState = JSON.stringify({ role: 'extend', source: srcClip, mode: 'both', window: pinWin });
     } else if (relation === 'prepend' && existingShots.length > 0) {
       const dstIdx =
         typeof input.toClipIndex === 'number' && existingShots[input.toClipIndex]
           ? input.toClipIndex
           : 0;
       const dstClip = existingShots[dstIdx].comfyRelPath || `${proj.id}/${existingShots[dstIdx].title}`;
-      pinState = JSON.stringify({ role: 'prepend', source: dstClip, window: '39' });
+      pinState = JSON.stringify({ role: 'prepend', source: dstClip, mode: 'both', window: pinWin });
     } else if (relation === 'bridge' && existingShots.length >= 2) {
       const fromIdx =
         typeof input.fromClipIndex === 'number' && existingShots[input.fromClipIndex]

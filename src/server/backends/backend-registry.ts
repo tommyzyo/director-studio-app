@@ -833,6 +833,12 @@ export class BackendRegistry {
         const unetChoices = Array.isArray((reqInfo.unet_name as unknown[])?.[0])
           ? ((reqInfo.unet_name as unknown[][])[0] as string[])
           : [];
+        const rawFallback = String(
+          ((node5._meta as Record<string, unknown> | undefined)?.raw_prompt_fallback as string | undefined) ||
+            (typeof (node5.inputs as Record<string, unknown> | undefined)?.prompt === 'string'
+              ? ((node5.inputs as Record<string, unknown>).prompt as string)
+              : ''),
+        );
         if (
           !unetChoices.includes('minimax_h3_image_pruned_int8_convrot.safetensors') &&
           unetChoices.includes('krea2_turbo_fp8_scaled.safetensors')
@@ -844,7 +850,7 @@ export class BackendRegistry {
             '1': { class_type: 'UNETLoader', inputs: { unet_name: 'krea2_turbo_fp8_scaled.safetensors', weight_dtype: 'default' } },
             '2': { class_type: 'CLIPLoader', inputs: { clip_name: 'qwen3vl_4b_fp8_scaled.safetensors', type: 'krea2', device: 'default' } },
             '3': { class_type: 'VAELoader', inputs: { vae_name: 'qwen_image_vae.safetensors' } },
-            '4': { class_type: 'CLIPTextEncode', inputs: { text: String(condIn.prompt ?? ''), clip: ['2', 0] } },
+            '4': { class_type: 'CLIPTextEncode', inputs: { text: rawFallback, clip: ['2', 0] } },
             '5': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['4', 0] } },
             '6': { class_type: 'EmptySD3LatentImage', inputs: { width: Number(condIn.width ?? 1664), height: Number(condIn.height ?? 928), batch_size: 1 } },
             '7': {
@@ -865,6 +871,30 @@ export class BackendRegistry {
             '8': { class_type: 'VAEDecode', inputs: { samples: ['7', 0], vae: ['3', 0] } },
             '9': { class_type: 'SaveImage', inputs: { images: ['8', 0], filename_prefix: String(saveIn.filename_prefix ?? 'director_studio') } },
           };
+        } else if (workflowGraph['pe_clip']) {
+          const clipRes = await colabEngine.callComfyHttpOnRuntime(
+            runtime.endpoint,
+            'GET',
+            '/object_info/CLIPLoader',
+            undefined,
+            10_000,
+          );
+          const clipRec = (clipRes.body && typeof clipRes.body === 'object' ? clipRes.body : {}) as Record<string, unknown>;
+          const clipInfo = (clipRec.CLIPLoader as Record<string, unknown> | undefined) || {};
+          const clipReq = ((clipInfo.input as Record<string, unknown> | undefined)?.required as Record<string, unknown> | undefined) || {};
+          const clipChoices = Array.isArray((clipReq.clip_name as unknown[])?.[0])
+            ? ((clipReq.clip_name as unknown[][])[0] as string[])
+            : [];
+          if (clipChoices.length > 0 && !clipChoices.includes('qwen3.5_9b_w4a8_gptq.safetensors')) {
+            const cloned = JSON.parse(JSON.stringify(workflowGraph)) as Record<string, Record<string, unknown>>;
+            delete cloned['pe_clip'];
+            delete cloned['pe_gen'];
+            delete cloned['pe_extract'];
+            if (cloned['5']?.inputs) {
+              (cloned['5'].inputs as Record<string, unknown>).prompt = rawFallback;
+            }
+            effectiveGraph = cloned;
+          }
         }
       } catch {
         // fall through with original workflow
