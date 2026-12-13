@@ -1363,22 +1363,18 @@ export class StudioWorkspace {
               inputs: { vae_name: 'minimax_h3_video_vae_fp16.safetensors' },
             };
             encodeGraph['load_video'] = {
-              class_type: 'VHS_LoadVideo',
-              inputs: {
-                video: uploadedVideo,
-                force_rate: 0,
-                custom_width: 0,
-                custom_height: 0,
-                frame_load_cap: 0,
-                skip_first_frames: 0,
-                select_every_nth: 1,
-              },
+              class_type: 'LoadVideo',
+              inputs: { file: uploadedVideo },
+            };
+            encodeGraph['vid_comp'] = {
+              class_type: 'GetVideoComponents',
+              inputs: { video: ['load_video', 0] },
             };
             encodeGraph['encode'] = {
               class_type: 'BExplainsH3EncodeVideo',
               inputs: {
                 vae: ['vae', 0],
-                frames: ['load_video', 0],
+                frames: ['vid_comp', 0],
                 fps: Number(body.fps ?? 24),
                 name: displayName,
                 reference_megapixels: refMp,
